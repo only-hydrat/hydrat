@@ -291,7 +291,7 @@ is a valid result; forced transitions are covered by store/controller tests.
 
 The agent owns separate background qualification and active-critical Xray
 processes. The main-Xray process that serves WireGuard clients is outside both
-lifecycles. Background Xray recycles after 250 completed probes. Active Xray
+lifecycles. Background Xray recycles after 500 completed probes. Active Xray
 keeps bounded, warmed candidate-to-slot mappings and does not recycle by probe
 count; resource, cleanup, readiness and child-exit guards remain active.
 
@@ -299,7 +299,7 @@ Fixed production limits:
 
 | Limit | Value |
 | --- | ---: |
-| Background probes per epoch | 250 |
+| Background probes per epoch | 500 |
 | Active probes per epoch | unlimited by count |
 | Probe RSS | 256 MiB |
 | Probe file descriptors | 512 |

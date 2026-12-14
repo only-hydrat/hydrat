@@ -13,11 +13,38 @@ import (
 // ProbeDiagnostics contains only bounded operational metadata, never raw errors
 // from Xray, requests, subscription payloads or response bodies.
 type ProbeDiagnostics struct {
-	Phase         string `json:"phase,omitempty"`
-	QueueMS       int64  `json:"queue_ms,omitempty"`
-	ElapsedMS     int64  `json:"elapsed_ms,omitempty"`
-	RuntimeStatus string `json:"runtime_status,omitempty"`
-	RuntimeEpoch  uint64 `json:"runtime_epoch,omitempty"`
+	Phase          string `json:"phase,omitempty"`
+	QueueMS        int64  `json:"queue_ms,omitempty"`
+	ElapsedMS      int64  `json:"elapsed_ms,omitempty"`
+	RuntimeStatus  string `json:"runtime_status,omitempty"`
+	RuntimeEpoch   uint64 `json:"runtime_epoch,omitempty"`
+	LivenessMS     uint32 `json:"liveness_ms,omitempty"`
+	GatesMS        uint32 `json:"gates_ms,omitempty"`
+	MTProtoMS      uint32 `json:"mtproto_ms,omitempty"`
+	UDPMS          uint32 `json:"udp_ms,omitempty"`
+	SpeedHeadersMS uint32 `json:"speed_headers_ms,omitempty"`
+	SpeedBodyMS    uint32 `json:"speed_body_ms,omitempty"`
+}
+
+func (d *ProbeDiagnostics) RecordStage(phase string, elapsed time.Duration) {
+	ms := uint32(min(600_000, max(0, elapsed.Milliseconds())))
+	switch phase {
+	case "liveness":
+		d.LivenessMS = ms
+	case "gates":
+		d.GatesMS = ms
+	case "mtproto":
+		d.MTProtoMS = ms
+	case "udp":
+		d.UDPMS = ms
+	case "speed_headers":
+		d.SpeedHeadersMS = ms
+	case "speed_body":
+		d.SpeedBodyMS = ms
+	default:
+		return
+	}
+	d.Phase = phase
 }
 
 type ProbeError struct {
@@ -49,7 +76,8 @@ func IsProbeInfrastructureCode(code string) bool {
 
 func safeProbePhase(phase string) string {
 	switch phase {
-	case "admission", "queue", "runtime", "configure", "measure", "cleanup", "transport", "response":
+	case "admission", "queue", "runtime", "configure", "measure", "cleanup", "transport", "response",
+		"liveness", "gates", "mtproto", "udp", "speed_headers", "speed_body":
 		return phase
 	default:
 		return "measure"
@@ -100,6 +128,10 @@ func ProbeFailureDetails(response ProbeResponse, err error) (string, string) {
 	d.sanitize()
 	details := fmt.Sprintf("phase=%s queue_ms=%d elapsed_ms=%d runtime=%s epoch=%d",
 		d.Phase, d.QueueMS, d.ElapsedMS, d.RuntimeStatus, d.RuntimeEpoch)
+	if d.LivenessMS|d.GatesMS|d.MTProtoMS|d.UDPMS|d.SpeedHeadersMS|d.SpeedBodyMS != 0 {
+		details += fmt.Sprintf(" liveness_ms=%d gates_ms=%d mtproto_ms=%d udp_ms=%d speed_headers_ms=%d speed_body_ms=%d",
+			d.LivenessMS, d.GatesMS, d.MTProtoMS, d.UDPMS, d.SpeedHeadersMS, d.SpeedBodyMS)
+	}
 	if response.QoE != nil {
 		details += qoe.HTTPFailureSummary(response.QoE.ApplicationChecks)
 	}
@@ -163,6 +195,12 @@ func (client *Client) WaitForBackgroundProbes(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// BackgroundProbesReady shares the recovery poll with qualification without
+// blocking the QoE sweep or issuing a health RPC during normal operation.
+func (client *Client) BackgroundProbesReady(ctx context.Context) bool {
+	return client.checkBackgroundProbes(ctx, 5*time.Second)
 }
 
 func (client *Client) backgroundProbesReady(ctx context.Context) bool {

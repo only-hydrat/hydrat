@@ -16,6 +16,7 @@ type Measurer struct {
 	UDPCheck       func(context.Context, string) bool
 	UDPNon443Check func(context.Context, string) bool
 	Now            func() time.Time
+	StageDone      func(string, time.Duration)
 }
 
 func (measurer Measurer) Measure(ctx context.Context, socksAddress string, protocol health.Protocol) (health.Metrics, error) {
@@ -48,6 +49,14 @@ func (measurer Measurer) measure(
 	client := measurer.client(socksAddress)
 	defer client.CloseIdleConnections()
 	metrics := health.Metrics{}
+	stageStart := time.Now()
+	finish := func(stage string) {
+		if measurer.StageDone != nil {
+			end := time.Now()
+			measurer.StageDone(stage, end.Sub(stageStart))
+			stageStart = end
+		}
+	}
 	latencies := make([]time.Duration, 0, 2)
 	var failedEndpoint string
 	for _, endpoint := range []string{"https://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204"} {
@@ -72,6 +81,10 @@ func (measurer Measurer) measure(
 			}
 		}
 	}
+	finish("liveness")
+	if err := ctx.Err(); err != nil {
+		return metrics, err
+	}
 	metrics.SuccessRatio = float64(len(latencies)) / 2
 	metrics.PacketDropRatio = 1 - metrics.SuccessRatio
 	for _, latency := range latencies {
@@ -82,6 +95,7 @@ func (measurer Measurer) measure(
 	}
 
 	gates := CheckHTTPGatesWithConfig(ctx, client, measurer.GateConfig)
+	finish("gates")
 	metrics.ChatGPTWeb = gates.ChatGPTWeb
 	metrics.OpenAI401 = gates.OpenAI401
 	metrics.TelegramWeb = gates.TelegramWeb
@@ -90,6 +104,11 @@ func (measurer Measurer) measure(
 	metrics.CustomGates = gates.CustomGates
 	if err := ctx.Err(); err != nil {
 		return metrics, err
+	}
+	// A mandatory web failure already rules out both TCP and UDP.
+	// Keep Tor's measurements and the VLESS liveness retry unchanged.
+	if protocol == health.ProtocolVLESS && metrics.WebFailureCode() != "" {
+		return metrics, nil
 	}
 	if measurer.MTProtoCheck != nil {
 		metrics.TelegramMTProto = measurer.MTProtoCheck(ctx, socksAddress)
@@ -100,12 +119,17 @@ func (measurer Measurer) measure(
 		})
 		metrics.TelegramMTProto = ok
 	}
+	finish("mtproto")
 	if protocol == health.ProtocolVLESS {
+		if !metrics.TelegramMTProto || ctx.Err() != nil {
+			return metrics, ctx.Err()
+		}
 		if udpCheck != nil {
 			metrics.UDP = udpCheck(ctx, socksAddress)
 		} else {
 			metrics.UDP = CheckQUIC(ctx, socksAddress)
 		}
+		finish("udp")
 	}
 	if err := ctx.Err(); err != nil {
 		return metrics, err
@@ -115,8 +139,10 @@ func (measurer Measurer) measure(
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=1048576", nil)
 	if err == nil {
 		response, requestErr := client.Do(request)
+		finish("speed_headers")
 		if requestErr == nil {
 			bytesRead, _ := discardBody(ctx, response.Body, 1024*1024)
+			finish("speed_body")
 			duration := now().Sub(started)
 			if response.StatusCode >= 200 && response.StatusCode < 300 && duration > 0 {
 				metrics.ThroughputMbps = float64(bytesRead*8) / duration.Seconds() / 1_000_000

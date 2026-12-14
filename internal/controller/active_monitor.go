@@ -223,10 +223,14 @@ func (monitor *ActiveMonitor) Run(ctx context.Context, now time.Time) (runErr er
 		}
 	}
 	candidateByID := make(map[string]store.Candidate, len(candidates))
+	ids := make([]string, 0, len(assigned))
 	for _, candidate := range candidates {
 		candidateByID[candidate.ID] = candidate
+		if assigned[candidate.ID] {
+			ids = append(ids, candidate.ID)
+		}
 	}
-	healthRows, err := monitor.Store.ListCandidateHealth(ctx)
+	healthRows, err := monitor.Store.CandidateHealthByIDs(ctx, ids)
 	if err != nil {
 		return err
 	}
@@ -294,7 +298,7 @@ func (monitor *ActiveMonitor) Run(ctx context.Context, now time.Time) (runErr er
 					promoteOnSuccess: item.promoteOnSuccess,
 					proofFreshAfter:  item.proofFreshAfter,
 				}},
-				healthByID, candidateByID,
+				candidateByID,
 			); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -433,7 +437,7 @@ func (monitor *ActiveMonitor) Run(ctx context.Context, now time.Time) (runErr er
 	}
 
 	return monitor.applyReservedObservations(
-		ctx, now, observations, healthByID, candidateByID,
+		ctx, now, observations, candidateByID,
 	)
 }
 

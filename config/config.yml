@@ -63,7 +63,7 @@ probes:
 
 probe_runtime:
   # Background Xray only. Use 500 for fewer restarts with the same RSS and FD limits.
-  max_probes: 250
+  max_probes: 500
   max_rss_mib: 256
   max_fds: 2048
   drain_timeout: 25s

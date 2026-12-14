@@ -1158,7 +1158,7 @@ func (fixture *runtimeFixture) config(overrides Config) Config {
 		Binary:           "xray",
 		ConfigPath:       "/etc/hydrat/xray-probe.json",
 		APIAddress:       "127.0.0.1:10086",
-		MaxProbes:        250,
+		MaxProbes:        defaultMaxProbes,
 		MaxRSSBytes:      256 * testMiB,
 		MaxFDs:           512,
 		DrainTimeout:     100 * time.Millisecond,

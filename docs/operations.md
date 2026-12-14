@@ -291,7 +291,7 @@ forced transition покрывается store/controller tests.
 
 Agent владеет отдельными Xray-процессами для background qualification и
 active-critical. Main Xray, обслуживающий клиентов WireGuard, не входит ни в
-один из этих lifecycle. Background Xray пересоздаётся после 250 завершённых
+один из этих lifecycle. Background Xray пересоздаётся после 500 завершённых
 probe. Active Xray хранит bounded прогретые сопоставления candidate-to-slot и
 не пересоздаётся по счётчику probe; ограничения ресурсов, cleanup, readiness и
 child-exit продолжают действовать.
@@ -300,7 +300,7 @@ child-exit продолжают действовать.
 
 | Лимит | Значение |
 | --- | ---: |
-| Background probe за epoch | 250 |
+| Background probe за epoch | 500 |
 | Active probe за epoch | без ограничения по количеству |
 | Probe RSS | 256 MiB |
 | Probe file descriptors | 512 |

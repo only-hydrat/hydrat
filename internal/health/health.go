@@ -46,14 +46,13 @@ func EvaluateWithMinVLESSScore(metrics Metrics, protocol Protocol, minScore floa
 	throughput := clamp(metrics.ThroughputMbps / 50)
 	load := 1 - clamp(metrics.ActiveLoad)
 	score := 50*stability + 25*latency + 15*throughput + 10*load
-	gates := metrics.ChatGPTWeb && metrics.OpenAI401 && metrics.TelegramWeb &&
-		metrics.TelegramMTProto && metrics.YouTubeWeb && metrics.InstagramWeb
+	gates := metrics.WebFailureCode() == "" && metrics.TelegramMTProto
 	tcp := gates && (protocol == ProtocolTor || score >= minScore)
 	udp := tcp && protocol == ProtocolVLESS && metrics.UDP
 	return Evaluation{Score: score, TCPQualified: tcp, UDPQualified: udp}
 }
 
-func QualificationFailureCode(metrics Metrics, evaluation Evaluation) string {
+func (metrics Metrics) WebFailureCode() string {
 	switch {
 	case !metrics.ChatGPTWeb:
 		return "chatgpt_web_failed"
@@ -61,12 +60,22 @@ func QualificationFailureCode(metrics Metrics, evaluation Evaluation) string {
 		return "openai_api_failed"
 	case !metrics.TelegramWeb:
 		return "telegram_web_failed"
-	case !metrics.TelegramMTProto:
-		return "telegram_mtproto_failed"
 	case !metrics.YouTubeWeb:
 		return "youtube_web_failed"
 	case !metrics.InstagramWeb:
 		return "instagram_web_failed"
+	default:
+		return ""
+	}
+}
+
+func QualificationFailureCode(metrics Metrics, evaluation Evaluation) string {
+	if code := metrics.WebFailureCode(); code != "" {
+		return code
+	}
+	switch {
+	case !metrics.TelegramMTProto:
+		return "telegram_mtproto_failed"
 	case !evaluation.TCPQualified:
 		return "score_too_low"
 	default:

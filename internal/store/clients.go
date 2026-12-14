@@ -31,21 +31,74 @@ func (client ClientRecord) RouteReserved(now time.Time) bool {
 		*client.LastTrafficAt <= now.Unix() && now.Unix()-*client.LastTrafficAt < int64(ClientInactiveAfter/time.Second)
 }
 
-// WireGuard counters include handshake and keepalive packets. Presence uses
-// the gateway's decrypted-packet timestamp, never encrypted transfer counters.
-func (store *Store) RecordPeerActivity(ctx context.Context, id string, at time.Time, peer wireguard.PeerActivity) error {
+const peerActivityUpdate = `UPDATE clients SET
+        last_traffic_at=CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_traffic_at,0),?) ELSE last_traffic_at END,
+        latest_handshake=?, activity_seen=1, rx_bytes=?, tx_bytes=?, updated_at=? WHERE id=?`
+
+// Presence uses the gateway's decrypted-packet timestamp. WireGuard counters
+// also include handshake and keepalive packets.
+func peerActivityArgs(id string, at time.Time, peer wireguard.PeerActivity) []any {
 	traffic := peer.LastUserTraffic
 	if traffic.After(at) {
 		traffic = at
 	}
-	result, err := store.db.ExecContext(ctx, `UPDATE clients SET
-		last_traffic_at=CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_traffic_at,0),?) ELSE last_traffic_at END,
-		latest_handshake=?, activity_seen=1, rx_bytes=?, tx_bytes=?, updated_at=? WHERE id=?`,
-		unixOrNil(traffic), unixOrNil(traffic), unixOrNil(peer.LatestHandshake), peer.RXBytes, peer.TXBytes, at.Unix(), id)
+	return []any{unixOrNil(traffic), unixOrNil(traffic), unixOrNil(peer.LatestHandshake), peer.RXBytes, peer.TXBytes, at.Unix(), id}
+}
+
+func (store *Store) RecordPeerActivity(ctx context.Context, id string, at time.Time, peer wireguard.PeerActivity) error {
+	result, err := store.db.ExecContext(ctx, peerActivityUpdate, peerActivityArgs(id, at, peer)...)
 	if err != nil {
 		return err
 	}
 	return requireAffected(result, "client")
+}
+
+// Resolve public keys and apply the sample in the same transaction. Peers
+// removed since the gateway poll must not update a replacement client.
+func (store *Store) RecordPeerActivities(ctx context.Context, at time.Time, peers []wireguard.PeerActivity) error {
+	if len(peers) == 0 {
+		return ctx.Err()
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT public_key,id FROM clients ORDER BY address,id")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	ids := make(map[string]string, len(peers))
+	for rows.Next() {
+		var key, id string
+		if err := rows.Scan(&key, &id); err != nil {
+			return err
+		}
+		ids[key] = id
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	stmt, err := tx.PrepareContext(ctx, peerActivityUpdate)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, peer := range peers {
+		id, ok := ids[peer.PublicKey]
+		if !ok {
+			continue
+		}
+		result, err := stmt.ExecContext(ctx, peerActivityArgs(id, at, peer)...)
+		if err != nil {
+			return err
+		}
+		if err := requireAffected(result, "client"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (store *Store) PutClient(ctx context.Context, client ClientRecord, wireGuardConfig string) error {

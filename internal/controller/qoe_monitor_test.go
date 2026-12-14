@@ -414,6 +414,74 @@ func TestQoEMonitorSelectsAssignedCandidateWithoutHealthOrProbeMembership(t *tes
 	}
 }
 
+type restartingQoEAgent struct {
+	recordingQoEAgent
+	ready bool
+}
+
+func (a *restartingQoEAgent) BackgroundProbesReady(context.Context) bool { return a.ready }
+
+func TestQoEAdmissionResumesWithoutLosingCadence(t *testing.T) {
+	db, c := qoeMonitorStore(t, []qoeCandidateSpec{{name: "a", tcp: true, score: 90}})
+	now := time.Unix(1_800_000_000, 0)
+	seedDegradedQoE(t, db, c["a"], now.Add(-time.Minute))
+	a := &restartingQoEAgent{ready: true}
+	a.customResponse = true
+	a.response = agentapi.ProbeResponse{FailureClass: agentapi.FailureInfrastructure, ErrorCode: "probe_runtime_unavailable"}
+	m := &QoEMonitor{Store: db, Agent: a, Workers: 4, Policy: qoe.DefaultPolicy()}
+	for _, sec := range []int{0, 1, 16, 17} {
+		a.now = now.Add(time.Duration(sec) * time.Second)
+		a.ready = sec != 1
+		if err := m.Run(t.Context(), a.now); err != nil {
+			t.Fatal(err)
+		}
+		a.customResponse = false
+		expected := 1
+		if sec >= 16 {
+			expected++
+		}
+		if len(a.callIDs()) != expected || mustSingleQoEState(t, db).WindowValid != expected+2 {
+			t.Fatalf("t=%d got calls=%d, want %d", sec, len(a.callIDs()), expected)
+		}
+	}
+}
+
+func TestQoERecoveryPrefersWorkingPoolWithoutStarvingOthers(t *testing.T) {
+	var specs []qoeCandidateSpec
+	for i := range 10 {
+		specs = append(specs, qoeCandidateSpec{name: fmt.Sprint("route", i), tcp: true, score: 90})
+	}
+	db, c := qoeMonitorStore(t, specs)
+	now := time.Unix(1_800_000_000, 0)
+	var pool []string
+	inPool := map[string]bool{}
+	for i, s := range specs {
+		v := c[s.name]
+		seedDegradedQoE(t, db, v, now.Add(-time.Duration(i+2)*time.Minute))
+		if i < 4 {
+			pool = append(pool, v.Fingerprint)
+			inPool[v.ID] = true
+		}
+	}
+	if err := db.ReplaceWorkingPool(t.Context(), pool, nil); err != nil {
+		t.Fatal(err)
+	}
+	a := &recordingQoEAgent{now: now}
+	m := &QoEMonitor{Store: db, Agent: a, Workers: 4, Policy: qoe.DefaultPolicy()}
+	if err := m.Run(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, id := range a.callIDs() {
+		if inPool[id] {
+			n++
+		}
+	}
+	if len(a.callIDs()) != 4 || n != 3 {
+		t.Fatalf("total=%d working=%d want 4/3", len(a.callIDs()), n)
+	}
+}
+
 func TestQoEMonitorSelectsDegradedVLESSOutsideWorkingPool(t *testing.T) {
 	database, candidates := qoeMonitorStore(t, []qoeCandidateSpec{{name: "degraded", tcp: true, score: 90}})
 	candidate := candidates["degraded"]

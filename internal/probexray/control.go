@@ -1,13 +1,14 @@
 package probexray
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"log"
 	"sync"
+	"time"
 
 	"github.com/only-hydrat/hydrat/internal/xrayapi"
 )
@@ -22,13 +23,15 @@ type SlotCandidate struct {
 }
 
 type Control struct {
-	binary     string
-	server     string
-	slots      int
-	runner     xrayapi.Runner
-	gate       *priorityGate
-	lastDigest [sha256.Size]byte
-	hasDigest  bool
+	binary                        string
+	server                        string
+	slots                         int
+	runner                        xrayapi.Runner
+	gate                          *priorityGate
+	mutations, commands, failures int
+	waited, running               time.Duration
+	// Absent means empty. A nil entry may have been modified by a failed
+	// command and must stay blocked until its own range is cleaned up.
 	configured map[int]json.RawMessage
 	epoch      uint64
 }
@@ -50,8 +53,6 @@ func (control *Control) Configure(ctx context.Context, candidates []SlotCandidat
 func (control *Control) Reset(epoch uint64) {
 	control.gate.reset(func() {
 		control.epoch = epoch
-		control.lastDigest = [sha256.Size]byte{}
-		control.hasDigest = false
 		control.configured = make(map[int]json.RawMessage)
 	})
 }
@@ -115,11 +116,25 @@ func (control *Control) configureRange(
 	candidates []SlotCandidate,
 	priority bool,
 ) error {
+	start := time.Now()
 	if err := control.gate.acquire(ctx, priority); err != nil {
 		return err
 	}
 	defer control.gate.release()
-	return control.configureRangeLocked(ctx, epoch, offset, slots, candidates)
+	acquired := time.Now()
+	err := control.configureRangeLocked(ctx, epoch, offset, slots, candidates)
+	control.waited += acquired.Sub(start)
+	control.running += time.Since(acquired)
+	control.mutations++
+	if err != nil {
+		control.failures++
+	}
+	if control.mutations == 1000 {
+		log.Printf("probe control slots=%d calls=%d commands=%d failures=%d wait_ms=%d run_ms=%d", control.slots, control.mutations, control.commands, control.failures, control.waited.Milliseconds(), control.running.Milliseconds())
+		control.mutations, control.commands, control.failures = 0, 0, 0
+		control.waited, control.running = 0, 0
+	}
+	return err
 }
 
 func (control *Control) configureRangeLocked(
@@ -137,55 +152,63 @@ func (control *Control) configureRangeLocked(
 	if offset < 0 || slots <= 0 || offset+slots > control.slots {
 		return errors.New("invalid probe slot range")
 	}
-	sorted := append([]SlotCandidate(nil), candidates...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Slot < sorted[j].Slot })
-	next := make(map[int]json.RawMessage, len(control.configured)+len(sorted))
+	next := make(map[int]json.RawMessage, len(control.configured)+len(candidates))
 	for slot, config := range control.configured {
 		if slot < offset || slot >= offset+slots {
-			next[slot] = append(json.RawMessage(nil), config...)
+			next[slot] = config
 		}
 	}
-	seen := make(map[int]bool)
-	for _, candidate := range sorted {
-		if candidate.Slot < 0 || candidate.Slot >= slots || seen[candidate.Slot] {
+	for _, candidate := range candidates {
+		slot := offset + candidate.Slot
+		if candidate.Slot < 0 || candidate.Slot >= slots || len(candidate.Config) == 0 || next[slot] != nil {
 			return fmt.Errorf("invalid or duplicate probe slot %d", candidate.Slot)
 		}
-		seen[candidate.Slot] = true
-		globalSlot := offset + candidate.Slot
-		next[globalSlot] = append(json.RawMessage(nil), candidate.Config...)
+		next[slot] = bytes.Clone(candidate.Config)
 	}
-	encodedCandidates, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	digest := sha256.Sum256(encodedCandidates)
-	if control.hasDigest && digest == control.lastDigest {
-		return nil
-	}
-	outbounds := make([]map[string]any, 0, len(sorted))
-	rules := make([]map[string]any, 0, control.slots+2)
-	rules = append(rules, map[string]any{
-		"type": "field", "ruleTag": "probe-api", "inboundTag": []string{"api"}, "outboundTag": "api",
-	})
+	var changed []int
+	var outbounds []map[string]any
 	for slot := offset; slot < offset+slots; slot++ {
-		tag := fmt.Sprintf("probe-outbound-%d", slot)
-		if err := control.checkMutation(ctx, epoch); err != nil {
-			return err
+		old, installed := control.configured[slot]
+		config := next[slot]
+		if (!installed || old != nil) && bytes.Equal(old, config) {
+			continue
 		}
-		_ = control.runner.Run(ctx, "", control.binary, "api", "rmo", "--server="+control.server, tag)
-		config, exists := next[slot]
-		if !exists {
+		changed = append(changed, slot)
+		if config == nil {
 			continue
 		}
 		var outbound map[string]any
 		if err := json.Unmarshal(config, &outbound); err != nil {
 			return err
 		}
-		outbound["tag"] = tag
+		if outbound == nil {
+			return errors.New("null probe outbound")
+		}
+		outbound["tag"] = fmt.Sprintf("probe-outbound-%d", slot)
 		outbounds = append(outbounds, outbound)
 	}
+	if len(changed) == 0 {
+		return nil
+	}
+	for _, slot := range changed {
+		if err := control.checkMutation(ctx, epoch); err != nil {
+			return err
+		}
+		_, installed := control.configured[slot]
+		control.configured[slot] = nil
+		if installed {
+			control.commands++
+			if err := control.runner.Run(ctx, "", control.binary, "api", "rmo", "--server="+control.server, fmt.Sprintf("probe-outbound-%d", slot)); err != nil {
+				return err
+			}
+		}
+	}
+	rules := make([]map[string]any, 0, control.slots+1)
+	rules = append(rules, map[string]any{
+		"type": "field", "ruleTag": "probe-api", "inboundTag": []string{"api"}, "outboundTag": "api",
+	})
 	for slot := 0; slot < control.slots; slot++ {
-		if _, exists := next[slot]; !exists {
+		if next[slot] == nil {
 			rules = append(rules, map[string]any{
 				"type": "field", "ruleTag": fmt.Sprintf("probe-block-%d", slot),
 				"inboundTag": []string{fmt.Sprintf("probe-slot-%d", slot)}, "outboundTag": "block",
@@ -203,6 +226,7 @@ func (control *Control) configureRangeLocked(
 		if err := control.checkMutation(ctx, epoch); err != nil {
 			return err
 		}
+		control.commands++
 		if err := control.runner.Run(ctx, string(body), control.binary, "api", "ado", "--server="+control.server); err != nil {
 			return err
 		}
@@ -211,11 +235,10 @@ func (control *Control) configureRangeLocked(
 	if err := control.checkMutation(ctx, epoch); err != nil {
 		return err
 	}
+	control.commands++
 	if err := control.runner.Run(ctx, string(routingBody), control.binary, "api", "adrules", "--server="+control.server); err != nil {
 		return err
 	}
-	control.lastDigest = digest
-	control.hasDigest = true
 	control.configured = next
 	return nil
 }

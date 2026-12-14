@@ -238,14 +238,23 @@ func (store *Store) OtherCandidateFingerprints(ctx context.Context, sourceID str
 }
 
 func (store *Store) ListCandidates(ctx context.Context, sourceID string) ([]Candidate, error) {
-	return listCandidates(ctx, store.db, sourceID, nil)
+	return listCandidates(ctx, store.db, sourceID, nil, nil)
 }
 
 func (store *Store) ListRoutableCandidates(
 	ctx context.Context,
 	referencedIDs []string,
 ) ([]Candidate, error) {
-	return listCandidates(ctx, store.db, "", referencedIDs)
+	return listCandidates(ctx, store.db, "", referencedIDs, nil)
+}
+
+// Keep every source for a requested fingerprint until the normal inventory
+// ordering has selected its owner. An ID filter alone could expose a duplicate.
+func (store *Store) ListQoECandidates(ctx context.Context, referencedIDs, needed []string) ([]Candidate, error) {
+	if len(needed) == 0 {
+		return nil, ctx.Err()
+	}
+	return listCandidates(ctx, store.db, "", referencedIDs, needed)
 }
 
 type candidateRowsQueryer interface {
@@ -267,7 +276,7 @@ func (store *Store) ListRoutableCandidatesSnapshot(
 	`).Scan(&epoch); err != nil {
 		return nil, 0, err
 	}
-	candidates, err := listCandidates(ctx, tx, "", referencedIDs)
+	candidates, err := listCandidates(ctx, tx, "", referencedIDs, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -281,7 +290,7 @@ func listCandidates(
 	ctx context.Context,
 	queryer candidateRowsQueryer,
 	sourceID string,
-	referencedIDs []string,
+	referencedIDs, needed []string,
 ) ([]Candidate, error) {
 	arguments := []any{sourceID, sourceID}
 	lifecyclePredicate := `c.lifecycle='active'`
@@ -296,6 +305,16 @@ func listCandidates(
 		for _, candidateID := range referencedIDs {
 			arguments = append(arguments, candidateID)
 		}
+	}
+	if needed != nil {
+		encoded, err := json.Marshal(needed)
+		if err != nil {
+			return nil, err
+		}
+		lifecyclePredicate += ` AND c.fingerprint IN (
+           SELECT fingerprint FROM candidates WHERE id IN (SELECT value FROM json_each(?))
+        )`
+		arguments = append(arguments, string(encoded))
 	}
 	rows, err := queryer.QueryContext(ctx, `
 		SELECT c.id, c.source_id, c.kind, c.label, c.fingerprint,

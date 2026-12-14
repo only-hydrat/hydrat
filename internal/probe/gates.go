@@ -215,36 +215,15 @@ func checkStatusDetailed(ctx context.Context, client *http.Client, url string, a
 		check.Code = "invalid_request"
 		return check
 	}
-	// Transport callbacks may run concurrently (including DNS and Happy Eyeballs).
-	var mu sync.Mutex
-	phase := "request"
 	budgetExhausted := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	setPhase := func(value string) { mu.Lock(); phase = value; mu.Unlock() }
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
-		DNSStart:          func(httptrace.DNSStartInfo) { setPhase("dns") },
-		ConnectStart:      func(string, string) { setPhase("connect") },
-		TLSHandshakeStart: func() { setPhase("tls") },
-		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
-			if err == nil {
-				setPhase("request")
-			}
-		},
-		GotConn: func(httptrace.GotConnInfo) { setPhase("request") },
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				setPhase("headers")
-			}
-		},
-	}))
+	request, phase := traceHTTPPhase(request)
 	originClient := *client
 	originClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	response, err := originClient.Do(request)
 	if err != nil {
-		mu.Lock()
-		check.Phase = phase
-		mu.Unlock()
+		check.Phase = phase()
 		check.Code = httpCheckErrorCode(err)
 		if budgetExhausted {
 			check.Code = "budget_exhausted"
@@ -272,6 +251,34 @@ func checkStatusDetailed(ctx context.Context, client *http.Client, url string, a
 		check.Code = "ok"
 	}
 	return check
+}
+
+func traceHTTPPhase(request *http.Request) (*http.Request, func() string) {
+	// Transport callbacks may run concurrently (including DNS and Happy Eyeballs).
+	var mu sync.Mutex
+	phase := "request"
+	setPhase := func(value string) { mu.Lock(); phase = value; mu.Unlock() }
+	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+		DNSStart:          func(httptrace.DNSStartInfo) { setPhase("dns") },
+		ConnectStart:      func(string, string) { setPhase("connect") },
+		TLSHandshakeStart: func() { setPhase("tls") },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err == nil {
+				setPhase("request")
+			}
+		},
+		GotConn: func(httptrace.GotConnInfo) { setPhase("request") },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				setPhase("headers")
+			}
+		},
+	}))
+	return request, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return phase
+	}
 }
 
 func httpCheckErrorCode(err error) string {

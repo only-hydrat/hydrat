@@ -63,6 +63,7 @@ type QoEMonitor struct {
 	standbyExploring   string
 	dispatchCursor     int
 	backgroundCursor   int
+	recoveryCursor     int
 	infraLast          map[string]qoeDiagnosticWindow
 	comparisons        map[string]qoeComparison
 	controlRequests    map[string]time.Time
@@ -121,7 +122,7 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	probeStates, err := monitor.Store.ListCandidateProbeStates(ctx)
+	probeByID, err := monitor.Store.QoEProbeStates(ctx)
 	if err != nil {
 		return err
 	}
@@ -149,10 +150,6 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	healthByID := make(map[string]store.CandidateHealth, len(healthRows))
 	for _, row := range healthRows {
 		healthByID[row.CandidateID] = row
-	}
-	probeByID := make(map[string]store.CandidateProbeState, len(probeStates))
-	for _, state := range probeStates {
-		probeByID[state.CandidateID] = state
 	}
 	qoeByID := make(map[string]qoe.State, len(qoeStates))
 	for _, state := range qoeStates {
@@ -192,10 +189,37 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 		}
 	}
 	referencedIDs := make([]string, 0, len(assigned))
-	for candidateID := range assigned {
-		referencedIDs = append(referencedIDs, candidateID)
+	for id := range assigned {
+		referencedIDs = append(referencedIDs, id)
 	}
-	candidates, err := monitor.Store.ListRoutableCandidates(ctx, referencedIDs)
+	// This is a superset of every job class. The existing per-job gates
+	// below still decide eligibility, deadlines and rotation.
+	needed := append([]string(nil), referencedIDs...)
+	for _, h := range healthRows {
+		if h.TCPQualified || h.UDPQualified || h.Score >= reserveDiagnosticFloor {
+			needed = append(needed, h.CandidateID)
+		}
+	}
+	for id, state := range qoeByID {
+		if state.Status == qoe.StatusDegraded {
+			needed = append(needed, id)
+		}
+	}
+	liveWarm := make(map[string]bool)
+	if monitor.Profiles != nil {
+		for _, profile := range monitor.Profiles.Profiles() {
+			needed = append(needed, profile.CandidateID)
+			if profile.Role == "warm" {
+				liveWarm[profile.CandidateID] = true
+			}
+		}
+	}
+	monitor.mu.Lock()
+	for id := range monitor.controlRequests {
+		needed = append(needed, id)
+	}
+	monitor.mu.Unlock()
+	candidates, err := monitor.Store.ListQoECandidates(ctx, referencedIDs, needed)
 	if err != nil {
 		return err
 	}
@@ -209,7 +233,7 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 		if !exists || !health.Available || (!health.TCPQualified && !health.UDPQualified) {
 			return false
 		}
-		if len(probeStates) == 0 {
+		if len(probeByID) == 0 {
 			return true
 		}
 		state, exists := probeByID[candidateID]
@@ -218,24 +242,22 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 		}
 		return state.InWorkingPool || state.Draining
 	}
-	liveWarm := make(map[string]bool)
-	if monitor.Profiles != nil {
-		for _, profile := range monitor.Profiles.Profiles() {
-			if profile.Role == "warm" {
-				liveWarm[profile.CandidateID] = true
-			}
-		}
-	}
 
 	selected := make([]store.Candidate, 0)
 	seen := make(map[string]bool)
 	intervalByID := make(map[string]time.Duration)
+	// Only VLESS shares the recycling Xray. Tor and onion retain their cadence.
+	backgroundReady := true
+	if agent, ok := monitor.Agent.(interface{ BackgroundProbesReady(context.Context) bool }); ok {
+		backgroundReady = agent.BackgroundProbesReady(ctx)
+	}
 	selectCandidate := func(candidateID string, interval time.Duration) {
 		if seen[candidateID] {
 			return
 		}
 		candidate, exists := candidateByID[candidateID]
-		if !exists || !monitor.due(candidateID, now, interval, qoeByID[candidateID].LastValidAt) {
+		if !exists || (!backgroundReady && candidate.Kind == sources.KindVLESS) ||
+			!monitor.due(candidateID, now, interval, qoeByID[candidateID].LastValidAt) {
 			return
 		}
 		seen[candidateID] = true
@@ -383,7 +405,8 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	}
 	// Critical routes get three launches for each background launch; background
 	// classes rotate so degraded routes cannot starve standby discovery or Tor.
-	var groups [4][]store.Candidate
+	const outsidePool = 4
+	var groups [5][]store.Candidate
 	for _, candidate := range selected {
 		group := 1 // qualified standby
 		switch {
@@ -393,6 +416,9 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 			group = 3
 		case qoeByID[candidate.ID].Status == qoe.StatusDegraded:
 			group = 2
+			if !qualified(candidate.ID) {
+				group = outsidePool
+			}
 		}
 		groups[group] = append(groups[group], candidate)
 	}
@@ -411,6 +437,16 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 		for i := 0; i < 3; i++ {
 			group := 1 + monitor.backgroundCursor%3
 			monitor.backgroundCursor = (monitor.backgroundCursor + 1) % 3
+			// Share the existing recovery turn 3:1. Fill unused slots from
+			// either queue, retaining oldest-first order within each.
+			if group == 2 && len(groups[outsidePool]) > 0 {
+				if len(groups[2]) == 0 || monitor.recoveryCursor == 3 {
+					group = outsidePool
+					monitor.recoveryCursor = 0
+				} else {
+					monitor.recoveryCursor++
+				}
+			}
 			if len(groups[group]) > 0 {
 				candidate := groups[group][0]
 				groups[group] = groups[group][1:]
@@ -465,7 +501,7 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	if onionJob != nil {
 		jobs = append(jobs, *onionJob)
 	}
-	if !monitor.SkipReserveDiagnostics && len(jobs) < monitor.workerCount() && !now.Before(monitor.lastReserveCheck.Add(defaultQoEIdleInterval)) {
+	if backgroundReady && !monitor.SkipReserveDiagnostics && len(jobs) < monitor.workerCount() && !now.Before(monitor.lastReserveCheck.Add(defaultQoEIdleInterval)) {
 		candidate := monitor.selectReserveCheck(now, candidates, assigned, probeByID, healthByID, qoeByID)
 		check := qoeProbeJob{candidate: candidate, reserveCheck: true}
 		if candidate.ID != "" && !seen[candidate.ID] && monitor.reserve(check.key(), now, qoe.EvidenceMaxAge, time.Time{}) {
@@ -482,9 +518,11 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+const reserveDiagnosticFloor = 75
+
 // Check score-only rejections when the pool lacks two independent UDP routes.
 // A sample taken here is diagnostic and cannot change routing eligibility.
-func (monitor *QoEMonitor) selectReserveCheck(now time.Time, candidates []store.Candidate, assigned map[string]bool, probes map[string]store.CandidateProbeState, healthByID map[string]store.CandidateHealth, quality map[string]qoe.State) store.Candidate {
+func (monitor *QoEMonitor) selectReserveCheck(now time.Time, candidates []store.Candidate, assigned map[string]bool, probes map[string]store.QoEProbeState, healthByID map[string]store.CandidateHealth, quality map[string]qoe.State) store.Candidate {
 	domains := make(map[string]bool)
 	for _, candidate := range candidates {
 		if candidate.Kind != sources.KindVLESS || candidate.Lifecycle != store.CandidateLifecycleActive || candidate.FailureDomain == "" {
@@ -508,7 +546,7 @@ func (monitor *QoEMonitor) selectReserveCheck(now time.Time, candidates []store.
 		}
 		p, h := probes[candidate.ID], healthByID[candidate.ID]
 		if p.LastErrorCode != "score_too_low" || p.BannedUntil.After(now) || h.TCPQualified ||
-			h.Score < 75 || h.Score >= health.DefaultMinVLESSScore || !activeObservationFresh(now, h.UpdatedAt, qoe.EvidenceMaxAge) {
+			h.Score < reserveDiagnosticFloor || h.Score >= health.DefaultMinVLESSScore || !activeObservationFresh(now, h.UpdatedAt, qoe.EvidenceMaxAge) {
 			continue
 		}
 		check := qoeProbeJob{candidate: candidate, reserveCheck: true}
@@ -641,14 +679,17 @@ func (monitor *QoEMonitor) probe(
 	if err != nil {
 		return err
 	}
-	monitor.markAttempt(key, monitor.probeTime(sweepAt, clockStartedAt))
 	response, err := monitor.Agent.ProbeQoE(ctx, agentapi.ProbeRequest{
 		CandidateID: candidate.ID, Kind: candidate.Kind, Payload: payload, Onion: job.onionInstance != "", ProfileInstance: job.onionInstance,
 	})
 	// Persist the completed measurement time and start the next cadence from
 	// completion, so a slow probe is fresh without being immediately retried.
 	completedAt := monitor.probeTime(sweepAt, clockStartedAt)
-	monitor.markAttempt(key, completedAt)
+	// A refused admission performed no measurement. The shared agent
+	// backoff gates retries until the next runtime is ready.
+	if !agentapi.SharedProbeUnavailable(response) || err != nil {
+		monitor.markAttempt(key, completedAt)
+	}
 	if job.reserveCheck {
 		if ctx.Err() == nil && (response.CandidateID == "" || response.CandidateID == candidate.ID) {
 			valid := err == nil && response.FailureClass != agentapi.FailureInfrastructure &&

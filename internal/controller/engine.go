@@ -185,7 +185,8 @@ type Engine struct {
 	mobileReserves      int
 	mobileMinVLESSScore float64
 	mobilePreferred     []string
-	activityGate        chan struct{}
+	activityMu          sync.Mutex
+	activityPoll        *activityPoll
 	// cycleGate makes one Engine the controller's single-writer boundary across
 	// activity collection, desired-plan persistence, agent apply, assignments,
 	// and the applied-generation mark while allowing deadline-bound emergency
@@ -264,7 +265,7 @@ func NewEngine(database *store.Store, agent Agent, profiles ProfileProvider, pla
 		store: database, agent: agent, profiles: profiles, scheduler: placement,
 		torSecret: append([]byte(nil), torSecret...), qoeEnabled: true,
 		qoePromotionWindow: qoe.DefaultPolicy().WindowSize,
-		dnsResolvers:       []string{"1.1.1.1"}, cycleGate: make(chan struct{}, 1), activityGate: make(chan struct{}, 1),
+		dnsResolvers:       []string{"1.1.1.1"}, cycleGate: make(chan struct{}, 1),
 		directSuffixes: []string{".ru"},
 	}
 	engine.cycleGate <- struct{}{}

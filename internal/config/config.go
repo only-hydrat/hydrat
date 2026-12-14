@@ -293,7 +293,7 @@ func Defaults() Config {
 			},
 		},
 		ProbeRuntime: ProbeRuntimeConfig{
-			MaxProbes:        250,
+			MaxProbes:        500,
 			MaxRSSMiB:        256,
 			MaxFDs:           2048,
 			DrainTimeout:     25 * time.Second,
@@ -536,7 +536,7 @@ func (c Config) Validate() error {
 		}
 	}
 	requiredProbeRuntime := ProbeRuntimeConfig{
-		MaxProbes:        250,
+		MaxProbes:        500,
 		MaxRSSMiB:        256,
 		MaxFDs:           2048,
 		DrainTimeout:     25 * time.Second,
@@ -544,8 +544,8 @@ func (c Config) Validate() error {
 		ReadinessTimeout: 60 * time.Second,
 		CleanupTimeout:   3 * time.Second,
 	}
-	if c.ProbeRuntime.MaxProbes != requiredProbeRuntime.MaxProbes && c.ProbeRuntime.MaxProbes != 500 {
-		return fmt.Errorf("probe_runtime.max_probes must be %d or 500", requiredProbeRuntime.MaxProbes)
+	if c.ProbeRuntime.MaxProbes != requiredProbeRuntime.MaxProbes && c.ProbeRuntime.MaxProbes != 250 {
+		return fmt.Errorf("probe_runtime.max_probes must be 250 or %d", requiredProbeRuntime.MaxProbes)
 	}
 	if c.ProbeRuntime.MaxRSSMiB != requiredProbeRuntime.MaxRSSMiB {
 		return fmt.Errorf("probe_runtime.max_rss_mib must be %d", requiredProbeRuntime.MaxRSSMiB)

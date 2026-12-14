@@ -713,7 +713,7 @@ func TestProductionYAMLSeparatesClientAndUpstreamDNS(t *testing.T) {
 func TestProbeRuntimeDefaultsMatchFixedProductionBoundary(t *testing.T) {
 	got := Defaults().ProbeRuntime
 	want := ProbeRuntimeConfig{
-		MaxProbes:        250,
+		MaxProbes:        500,
 		MaxRSSMiB:        256,
 		MaxFDs:           2048,
 		DrainTimeout:     25 * time.Second,
@@ -772,6 +772,10 @@ func TestProductionYAMLUsesFixedProbeRuntimeBoundary(t *testing.T) {
 
 func TestExtendedProbeRuntimeKeepsResourceLimits(t *testing.T) {
 	c := Defaults()
+	c.ProbeRuntime.MaxProbes = 250
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	c.ProbeRuntime.MaxProbes = 500
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)

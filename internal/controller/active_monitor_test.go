@@ -25,6 +25,42 @@ import (
 	"github.com/only-hydrat/hydrat/internal/store"
 )
 
+// Simulate reservation of unsequenced test observations. The live path
+// always reserves before the RPC and reloads current health on completion.
+func (monitor *ActiveMonitor) applyObservations(
+	ctx context.Context,
+	now time.Time,
+	observations map[string]health.Observation,
+	_ map[string]store.CandidateHealth,
+	candidateByID map[string]store.Candidate,
+) error {
+	reserved := make(map[string]activeObservation, len(observations))
+	for candidateID, observation := range observations {
+		candidate, found := candidateByID[candidateID]
+		if !found {
+			continue
+		}
+		reservation, err := monitor.Store.ReserveCandidateObservation(
+			ctx, candidate, store.ObservationActive,
+		)
+		if errors.Is(err, store.ErrCandidateNoLongerCurrent) {
+			monitor.trackerMu.Lock()
+			monitor.clearCandidateActiveStateLocked(candidateID)
+			monitor.trackerMu.Unlock()
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		reserved[candidateID] = activeObservation{
+			observation: observation, reservation: reservation, completedAt: now,
+		}
+	}
+	return monitor.applyReservedObservations(
+		ctx, now, reserved, candidateByID,
+	)
+}
+
 func TestActiveMonitorObservationReservationOccursBeforeAgentRPC(t *testing.T) {
 	database, candidateID := activeMonitorStore(t)
 	candidates, err := database.ListCandidates(context.Background(), "")
@@ -452,7 +488,7 @@ func TestActiveMonitorSkippedDNSSequenceCannotConfirmFailure(t *testing.T) {
 			map[string]activeObservation{candidateID: {
 				observation:  health.Observation{PrimaryOK: true, ConfirmationOK: true},
 				availability: availability, reservation: reservation, completedAt: at,
-			}}, nil, map[string]store.Candidate{candidateID: candidate},
+			}}, map[string]store.Candidate{candidateID: candidate},
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -667,7 +703,6 @@ func applyTimestampedActiveObservation(
 			observation: observation, reservation: reservation,
 			probeStartedAt: probeStartedAt, completedAt: completedAt,
 		}},
-		nil,
 		map[string]store.Candidate{candidate.ID: candidate},
 	); err != nil {
 		t.Fatal(err)
@@ -696,7 +731,7 @@ func applyTimestampedActiveAvailabilityObservation(
 			observation:  health.Observation{PrimaryOK: true, ConfirmationOK: true},
 			availability: availability, reservation: reservation,
 			completedAt: completedAt,
-		}}, nil, map[string]store.Candidate{candidate.ID: candidate},
+		}}, map[string]store.Candidate{candidate.ID: candidate},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -2542,7 +2577,6 @@ func TestActiveMonitorObservationRejectedOldFailureDoesNotPoisonTracker(t *testi
 	}
 	monitor := ActiveMonitor{Store: database}
 	candidateByID := map[string]store.Candidate{candidateID: candidate}
-	healthy := mustCandidateHealth(t, database)[0]
 	if err := monitor.applyReservedObservations(
 		context.Background(),
 		base.Add(time.Second),
@@ -2552,7 +2586,6 @@ func TestActiveMonitorObservationRejectedOldFailureDoesNotPoisonTracker(t *testi
 			},
 			reservation: newSuccess,
 		}},
-		map[string]store.CandidateHealth{candidateID: healthy},
 		candidateByID,
 	); err != nil {
 		t.Fatal(err)
@@ -2564,7 +2597,6 @@ func TestActiveMonitorObservationRejectedOldFailureDoesNotPoisonTracker(t *testi
 			observation: health.Observation{},
 			reservation: oldFailure,
 		}},
-		map[string]store.CandidateHealth{candidateID: healthy},
 		candidateByID,
 	); err != nil {
 		t.Fatal(err)
@@ -2598,7 +2630,6 @@ func TestActiveMonitorObservationRejectedOldSuccessDoesNotCausePrematureRecovery
 	}
 	monitor := ActiveMonitor{Store: database}
 	candidateByID := map[string]store.Candidate{candidateID: candidate}
-	available := mustCandidateHealth(t, database)[0]
 	if err := monitor.applyReservedObservations(
 		ctx,
 		base,
@@ -2606,12 +2637,10 @@ func TestActiveMonitorObservationRejectedOldSuccessDoesNotCausePrematureRecovery
 			observation: health.Observation{},
 			reservation: newFailure,
 		}},
-		map[string]store.CandidateHealth{candidateID: available},
 		candidateByID,
 	); err != nil {
 		t.Fatal(err)
 	}
-	unavailable := mustCandidateHealth(t, database)[0]
 	healthyObservation := health.Observation{
 		PrimaryOK: true, ConfirmationOK: true,
 	}
@@ -2622,7 +2651,6 @@ func TestActiveMonitorObservationRejectedOldSuccessDoesNotCausePrematureRecovery
 			observation: healthyObservation,
 			reservation: oldSuccess,
 		}},
-		map[string]store.CandidateHealth{candidateID: unavailable},
 		candidateByID,
 	); err != nil {
 		t.Fatal(err)
@@ -2641,9 +2669,6 @@ func TestActiveMonitorObservationRejectedOldSuccessDoesNotCausePrematureRecovery
 				observation: healthyObservation,
 				reservation: reservation,
 			}},
-			map[string]store.CandidateHealth{
-				candidateID: mustCandidateHealth(t, database)[0],
-			},
 			candidateByID,
 		); err != nil {
 			t.Fatal(err)

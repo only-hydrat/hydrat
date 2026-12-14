@@ -18,6 +18,25 @@ import (
 	"github.com/only-hydrat/hydrat/internal/sources"
 )
 
+func TestFullTimeoutKeepsMeasurementStage(t *testing.T) {
+	runner := probeRunnerFunc(func(context.Context, ProbeMode, ProbeRequest) (ProbeResponse, error) {
+		var d ProbeDiagnostics
+		if err := json.Unmarshal([]byte(`{"phase":"mtproto","gates_ms":4000,"mtproto_ms":7999,"queue_ms":99999}`), &d); err != nil {
+			t.Fatal(err)
+		}
+		return ProbeResponse{Diagnostics: &d}, context.DeadlineExceeded
+	})
+	handler := NewServer(&recordingApplier{}, 4096, WithProbeRunner(runner))
+	resp, err := sendProbeHandler(t.Context(), handler, "/v1/probes/full", ProbeRequest{CandidateID: "candidate", Kind: "vless", Payload: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, details := ProbeFailureDetails(resp, nil)
+	if code != "probe_timeout" || !strings.Contains(details, "phase=mtproto") || !strings.Contains(details, "gates_ms=4000") || !strings.Contains(details, "mtproto_ms=7999") || strings.Contains(details, "queue_ms=99999") {
+		t.Fatalf("%s %s", code, details)
+	}
+}
+
 func TestQoEDiagnosticsSurviveAgentHTTPAndSafeProjection(t *testing.T) {
 	runner := probeRunnerFunc(func(context.Context, ProbeMode, ProbeRequest) (ProbeResponse, error) {
 		return ProbeResponse{FailureClass: FailureInfrastructure, ErrorCode: "qoe_application_gates_unavailable", QoE: &qoe.Observation{ApplicationChecks: []qoe.HTTPCheck{

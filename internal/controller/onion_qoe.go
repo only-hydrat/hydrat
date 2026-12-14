@@ -23,7 +23,7 @@ func (m *QoEMonitor) onionInstanceCurrent(id, instance string) bool {
 	return false
 }
 
-func (m *QoEMonitor) selectOnionJob(ctx context.Context, now time.Time, clients []store.ClientRecord, candidates map[string]store.Candidate, states map[string]store.CandidateProbeState, health map[string]store.CandidateHealth) (*qoeProbeJob, error) {
+func (m *QoEMonitor) selectOnionJob(ctx context.Context, now time.Time, clients []store.ClientRecord, candidates map[string]store.Candidate, states map[string]store.QoEProbeState, health map[string]store.CandidateHealth) (*qoeProbeJob, error) {
 	enabled := false
 	for _, c := range clients {
 		enabled = enabled || c.OnionEnabled && !c.Paused

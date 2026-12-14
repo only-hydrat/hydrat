@@ -84,6 +84,36 @@ func (store *Store) CandidateProbeState(ctx context.Context, fingerprint string)
 	return state, err
 }
 
+// QoEProbeState excludes diagnostics and qualification history from the
+// frequent QoE sweep. Keep off-pool candidates for reserve diagnostics.
+type QoEProbeState struct {
+	Status                         CandidateStatus
+	Stale, InWorkingPool, Draining bool
+	BannedUntil                    time.Time
+	LastErrorCode                  string
+}
+
+func (store *Store) QoEProbeStates(ctx context.Context) (map[string]QoEProbeState, error) {
+	rows, err := store.db.QueryContext(ctx, `SELECT candidate_id,status,stale,in_working_pool,draining,banned_until,last_error_code
+ FROM candidate_probe_state WHERE observation_placeholder=0 ORDER BY fingerprint`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]QoEProbeState)
+	for rows.Next() {
+		var id string
+		var state QoEProbeState
+		var banned sql.NullInt64
+		if err := rows.Scan(&id, &state.Status, &state.Stale, &state.InWorkingPool, &state.Draining, &banned, &state.LastErrorCode); err != nil {
+			return nil, err
+		}
+		state.BannedUntil = nullableTime(banned)
+		out[id] = state
+	}
+	return out, rows.Err()
+}
+
 func (store *Store) ListCandidateProbeStates(ctx context.Context) ([]CandidateProbeState, error) {
 	rows, err := store.db.QueryContext(ctx, candidateStateSelect+`
 		WHERE candidate_probe_state.observation_placeholder = 0

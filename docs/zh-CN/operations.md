@@ -253,13 +253,13 @@ SQL
 
 ## 探测运行时
 
-Agent 分别管理后台 qualification 与 active-critical Xray 进程。服务 WireGuard 客户端的 main Xray 不属于这两个生命周期。Background Xray 每完成 250 次探测后轮换。Active Xray 保留有界的预热 candidate-to-slot 映射，不按探测次数轮换；资源、清理、就绪及子进程退出保护仍然生效。
+Agent 分别管理后台 qualification 与 active-critical Xray 进程。服务 WireGuard 客户端的 main Xray 不属于这两个生命周期。Background Xray 每完成 500 次探测后轮换。Active Xray 保留有界的预热 candidate-to-slot 映射，不按探测次数轮换；资源、清理、就绪及子进程退出保护仍然生效。
 
 固定生产限制：
 
 | 限制 | 值 |
 | --- | ---: |
-| 每个 epoch 的后台探测 | 250 |
+| 每个 epoch 的后台探测 | 500 |
 | 每个 epoch 的 active 探测 | 不按数量限制 |
 | 探测 RSS | 256 MiB |
 | 探测文件描述符 | 512 |

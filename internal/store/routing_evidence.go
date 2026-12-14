@@ -169,16 +169,21 @@ func (store *Store) loadRoutingEvidenceSnapshot(ctx context.Context, referencedI
 	if err != nil {
 		return RoutingEvidenceSnapshot{}, err
 	}
-	for _, evidence := range candidates {
-		if err := loadCandidateRoutingEvidenceStateTx(ctx, tx, &evidence); err != nil {
+	// Stay in this read transaction across chunks. Preserve the inventory
+	// order instead of relying on the order of IN-query results.
+	for start := 0; start < len(candidates); start += 400 {
+		chunk := candidates[start:min(start+400, len(candidates))]
+		if err := loadRoutingStates(ctx, tx, chunk); err != nil {
 			return RoutingEvidenceSnapshot{}, err
 		}
-		evidence.Digest, err = evidence.semanticDigest()
+	}
+	for i := range candidates {
+		candidates[i].Digest, err = candidates[i].semanticDigest()
 		if err != nil {
 			return RoutingEvidenceSnapshot{}, err
 		}
-		snapshot.Candidates = append(snapshot.Candidates, evidence)
 	}
+	snapshot.Candidates = candidates
 	if err := tx.Commit(); err != nil {
 		return RoutingEvidenceSnapshot{}, err
 	}
@@ -300,9 +305,11 @@ func (store *Store) loadCandidateRoutingEvidenceTx(
 		return CandidateRoutingEvidence{}, fmt.Errorf("decrypt candidate: %w", err)
 	}
 	evidence.Payload = string(plain)
-	if err := loadCandidateRoutingEvidenceStateTx(ctx, tx, &evidence); err != nil {
+	single := []CandidateRoutingEvidence{evidence}
+	if err := loadRoutingStates(ctx, tx, single); err != nil {
 		return CandidateRoutingEvidence{}, err
 	}
+	evidence = single[0]
 	evidence.Digest, err = evidence.semanticDigest()
 	return evidence, err
 }
@@ -327,93 +334,107 @@ func scanCandidateRoutingEvidenceBase(row rowScanner) (
 	return evidence, encrypted, err
 }
 
-func loadCandidateRoutingEvidenceStateTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	evidence *CandidateRoutingEvidence,
-) error {
-	if evidence.Candidate.Kind == sources.KindTorBridge {
-		var encoded []byte
-		err := tx.QueryRowContext(ctx, `SELECT evidence FROM candidate_onion_qoe WHERE candidate_id=?`, evidence.Candidate.ID).Scan(&encoded)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+// Bind every ID, keeping the query prefix static.
+func routingRows(ctx context.Context, tx *sql.Tx, prefix string, keys []any, visit func(*sql.Rows) error) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, prefix+" IN ("+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+")", keys...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := visit(rows); err != nil {
 			return err
 		}
-		if err == nil {
-			var state OnionQoEState
-			if err = json.Unmarshal(encoded, &state); err != nil {
-				return err
+	}
+	return rows.Err()
+}
+
+func loadRoutingStates(ctx context.Context, tx *sql.Tx, batch []CandidateRoutingEvidence) error {
+	byID := make(map[string]*CandidateRoutingEvidence, len(batch))
+	ids := make([]any, 0, len(batch))
+	var torIDs, domains []any
+	byDomain := make(map[string][]*CandidateRoutingEvidence)
+	for i := range batch {
+		e := &batch[i]
+		c := e.Candidate
+		byID[c.ID] = e
+		ids = append(ids, c.ID)
+		if c.Kind == sources.KindTorBridge {
+			torIDs = append(torIDs, c.ID)
+		}
+		if key := c.FailureDomain; key != "" {
+			if len(byDomain[key]) == 0 {
+				domains = append(domains, key)
 			}
-			state.Samples = nil
-			evidence.OnionQoE = &state
+			byDomain[key] = append(byDomain[key], e)
 		}
 	}
-	var updated int64
-	var activeObserved sql.NullInt64
-	err := tx.QueryRowContext(ctx, `
-		SELECT candidate_id, score, tcp_qualified, udp_qualified, available,
-		       latency_ms, throughput_mbps, updated_at,
-		       active_observed_at, active_success,
-		       active_result_seq, active_applied_seq,
-		       failure_generation, active_failure_generation,
-		       active_hard_failure
-		FROM candidate_health
-		WHERE candidate_id=? AND observation_placeholder=0
-	`, evidence.Candidate.ID).Scan(
-		&evidence.Health.CandidateID, &evidence.Health.Score,
-		&evidence.Health.TCPQualified, &evidence.Health.UDPQualified,
-		&evidence.Health.Available, &evidence.Health.LatencyMS,
-		&evidence.Health.ThroughputMbps, &updated, &activeObserved,
-		&evidence.Health.ActiveSuccess, &evidence.ActiveResultSequence,
-		&evidence.ActiveAppliedSequence, &evidence.FailureGeneration,
-		&evidence.ActiveFailureGeneration, &evidence.Health.ActiveHardFailure,
-	)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		evidence.HasHealth = true
-		evidence.Health.UpdatedAt = timeFromUnix(updated)
-		if activeObserved.Valid {
-			evidence.Health.ActiveObservedAt = time.UnixMilli(activeObserved.Int64)
+	var h healthRecord
+	if err := routingRows(ctx, tx, healthSelect+" AND h.candidate_id", ids, func(rows *sql.Rows) error {
+		if err := h.scan(rows); err != nil {
+			return err
 		}
-		evidence.Health.ActiveCurrent = activeObserved.Valid &&
-			evidence.ActiveAppliedSequence > 0 &&
-			evidence.FailureGeneration == evidence.ActiveFailureGeneration
-	}
-	probe, err := scanCandidateProbeState(tx.QueryRowContext(
-		ctx, candidateStateSelect+`
-		WHERE candidate_probe_state.candidate_id=?
-		  AND candidate_probe_state.observation_placeholder=0`,
-		evidence.Candidate.ID,
-	))
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		e := byID[h.CandidateID]
+		e.Health, e.HasHealth = h.CandidateHealth, true
+		e.Health.UpdatedAt = timeFromUnix(h.UpdatedAt.Unix())
+		e.ActiveResultSequence, e.ActiveAppliedSequence = h.resultSeq, h.appliedSeq
+		e.FailureGeneration, e.ActiveFailureGeneration = h.generation, h.activeGeneration
+		return nil
+	}); err != nil {
 		return err
 	}
-	if err == nil {
-		evidence.Probe, evidence.HasProbe = probe, true
-	}
-	if evidence.Candidate.FailureDomain != "" {
-		domain, exists, err := loadFailureDomainState(
-			ctx, tx, evidence.Candidate.FailureDomain,
-		)
+	if err := routingRows(ctx, tx, candidateStateSelect+" WHERE observation_placeholder=0 AND candidate_id", ids, func(rows *sql.Rows) error {
+		p, err := scanCandidateProbeState(rows)
 		if err != nil {
 			return err
 		}
-		if exists {
-			evidence.FailureDomain, evidence.HasFailureDomain = domain, true
-		}
-	}
-	state, err := scanCandidateQoEState(tx.QueryRowContext(
-		ctx, candidateQoEStateSelect+` WHERE candidate_id=?`,
-		evidence.Candidate.ID,
-	))
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		e := byID[p.CandidateID]
+		e.Probe, e.HasProbe = p, true
+		return nil
+	}); err != nil {
 		return err
 	}
-	if err == nil {
-		evidence.QoE, evidence.HasQoE = state, true
+	if err := routingRows(ctx, tx, candidateQoEStateSelect+" WHERE candidate_id", ids, func(rows *sql.Rows) error {
+		state, err := scanCandidateQoEState(rows)
+		if err != nil {
+			return err
+		}
+		e := byID[state.CandidateID]
+		e.QoE, e.HasQoE = state, true
+		return nil
+	}); err != nil {
+		return err
 	}
-	return nil
+	if err := routingRows(ctx, tx, `SELECT domain,failure_count,window_started_at,open_until,canary_candidate,updated_at
+ FROM failure_domain_state WHERE domain`, domains, func(rows *sql.Rows) error {
+		state, err := scanFailureDomainState(rows)
+		if err != nil {
+			return err
+		}
+		for _, e := range byDomain[state.Domain] {
+			e.FailureDomain, e.HasFailureDomain = state, true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return routingRows(ctx, tx, "SELECT candidate_id,evidence FROM candidate_onion_qoe WHERE candidate_id", torIDs, func(rows *sql.Rows) error {
+		var id string
+		var encoded []byte
+		if err := rows.Scan(&id, &encoded); err != nil {
+			return err
+		}
+		var state OnionQoEState
+		if err := json.Unmarshal(encoded, &state); err != nil {
+			return err
+		}
+		state.Samples = nil
+		byID[id].OnionQoE = &state
+		return nil
+	})
 }
 
 func timeFromUnix(seconds int64) time.Time {

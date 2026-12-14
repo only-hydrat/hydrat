@@ -394,38 +394,47 @@ func (engine *Engine) applyPlan(
 	return nil
 }
 
+type activityPoll struct {
+	second int64
+	done   chan struct{}
+	err    error
+}
+
+// Only share an in-flight poll at the same timestamp resolution as SQLite.
+// A canceled owner cannot cancel a waiter with a separate deadline.
 func (engine *Engine) updateActivity(ctx context.Context, now time.Time) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case engine.activityGate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-engine.activityGate }()
-	peers, err := engine.agent.Activity(ctx)
-	if err != nil {
-		return err
-	}
-	clients, err := engine.store.ListClients(ctx)
-	if err != nil {
-		return err
-	}
-	byKey := make(map[string]store.ClientRecord, len(clients))
-	for _, client := range clients {
-		byKey[client.PublicKey] = client
-	}
-	for _, peer := range peers {
-		client, exists := byKey[peer.PublicKey]
-		if !exists {
-			continue
-		}
-		if err := engine.store.RecordPeerActivity(ctx, client.ID, now, peer); err != nil {
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		engine.activityMu.Lock()
+		poll := engine.activityPoll
+		if poll != nil {
+			engine.activityMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-poll.done:
+				if poll.second == now.Unix() && poll.err == nil {
+					return ctx.Err()
+				}
+				continue
+			}
+		}
+		poll = &activityPoll{second: now.Unix(), done: make(chan struct{})}
+		engine.activityPoll = poll
+		engine.activityMu.Unlock()
+		peers, err := engine.agent.Activity(ctx)
+		if err == nil {
+			err = engine.store.RecordPeerActivities(ctx, now, peers)
+		}
+		engine.activityMu.Lock()
+		engine.activityPoll = nil
+		poll.err = err
+		close(poll.done)
+		engine.activityMu.Unlock()
+		return err
 	}
-	return nil
 }
 
 // SyncActivity refreshes client traffic counters without running placement.

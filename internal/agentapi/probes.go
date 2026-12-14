@@ -196,6 +196,12 @@ func (server *Server) probe(response http.ResponseWriter, request *http.Request,
 	diagnostics.QueueMS = time.Since(started).Milliseconds()
 	diagnostics.Phase = "measure"
 	result, err := runner.Probe(ctx, mode, body)
+	if mode == ProbeModeFull && result.Diagnostics != nil {
+		// The RPC owns queue/runtime data, the runner owns measurement stages.
+		d := *result.Diagnostics
+		d.QueueMS, d.RuntimeStatus, d.RuntimeEpoch = diagnostics.QueueMS, diagnostics.RuntimeStatus, diagnostics.RuntimeEpoch
+		diagnostics = &d
+	}
 	if err != nil {
 		code := "probe_infrastructure"
 		if errors.Is(err, context.DeadlineExceeded) {

@@ -15,45 +15,10 @@ import (
 	"github.com/only-hydrat/hydrat/internal/store"
 )
 
-func (monitor *ActiveMonitor) applyObservations(
-	ctx context.Context,
-	now time.Time,
-	observations map[string]health.Observation,
-	healthByID map[string]store.CandidateHealth,
-	candidateByID map[string]store.Candidate,
-) error {
-	reserved := make(map[string]activeObservation, len(observations))
-	for candidateID, observation := range observations {
-		candidate, found := candidateByID[candidateID]
-		if !found {
-			continue
-		}
-		reservation, err := monitor.Store.ReserveCandidateObservation(
-			ctx, candidate, store.ObservationActive,
-		)
-		if errors.Is(err, store.ErrCandidateNoLongerCurrent) {
-			monitor.trackerMu.Lock()
-			monitor.clearCandidateActiveStateLocked(candidateID)
-			monitor.trackerMu.Unlock()
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		reserved[candidateID] = activeObservation{
-			observation: observation, reservation: reservation, completedAt: now,
-		}
-	}
-	return monitor.applyReservedObservations(
-		ctx, now, reserved, healthByID, candidateByID,
-	)
-}
-
 func (monitor *ActiveMonitor) applyReservedObservations(
 	ctx context.Context,
 	now time.Time,
 	observations map[string]activeObservation,
-	healthByID map[string]store.CandidateHealth,
 	candidateByID map[string]store.Candidate,
 ) error {
 	capacityChanged := false
@@ -67,11 +32,15 @@ func (monitor *ActiveMonitor) applyReservedObservations(
 	}()
 	monitor.trackerMu.Lock()
 	defer monitor.trackerMu.Unlock()
-	rows, err := monitor.Store.ListCandidateHealth(ctx)
+	ids := make([]string, 0, len(observations))
+	for id := range observations {
+		ids = append(ids, id)
+	}
+	rows, err := monitor.Store.CandidateHealthByIDs(ctx, ids)
 	if err != nil {
 		return err
 	}
-	healthByID = make(map[string]store.CandidateHealth, len(rows))
+	healthByID := make(map[string]store.CandidateHealth, len(rows))
 	for _, row := range rows {
 		healthByID[row.CandidateID] = row
 	}

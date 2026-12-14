@@ -12,6 +12,40 @@ import (
 	"github.com/only-hydrat/hydrat/internal/health"
 )
 
+func TestSkippedMTProtoDoesNotMaskYouTubeFailure(t *testing.T) {
+	h := health.Metrics{ChatGPTWeb: true, OpenAI401: true, TelegramWeb: true, InstagramWeb: true}
+	if code := health.QualificationFailureCode(h, health.Evaluation{}); code != "youtube_web_failed" {
+		t.Fatal(code)
+	}
+}
+
+func TestFullVLESSStopsAfterMandatoryFailure(t *testing.T) {
+	for _, stage := range []string{"web", "mtproto"} {
+		t.Run(stage, func(t *testing.T) {
+			var mt, udp, speed int
+			client := qoeSuccessClient()
+			base := client.Transport
+			client.Transport = gateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "speed.cloudflare.com" {
+					speed++
+				}
+				if r.URL.Host == "web.telegram.org" && stage == "web" {
+					return qoeResponse(http.StatusBadGateway, nil), nil
+				}
+				return base.RoundTrip(r)
+			})
+			m := Measurer{ClientFactory: func(string) *http.Client { return client },
+				MTProtoCheck: func(context.Context, string) bool { mt++; return false },
+				UDPCheck:     func(context.Context, string) bool { udp++; return true }}
+			h, err := m.MeasureVLESS(t.Context(), "local", "")
+			code := health.QualificationFailureCode(h, health.Evaluate(h, health.ProtocolVLESS))
+			if err != nil || code != "telegram_"+stage+"_failed" || udp != 0 || speed != 0 || (mt == 1) != (stage == "mtproto") {
+				t.Fatalf("code=%s err=%v mt=%d udp=%d speed=%d", code, err, mt, udp, speed)
+			}
+		})
+	}
+}
+
 func TestMeasurerRequiresBothLivenessEndpointsAndAllServiceGates(t *testing.T) {
 	client := &http.Client{Transport: gateRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		status := http.StatusNoContent

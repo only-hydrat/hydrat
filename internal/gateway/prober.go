@@ -345,14 +345,21 @@ func (prober *Prober) measureVLESS(
 		return qoeProbeResponse(request.CandidateID, observation), nil
 	}
 	if mode == agentapi.ProbeModeFull {
-		metrics, err := prober.measurer.MeasureVLESS(ctx, address, vlessFlow(request.Payload))
+		measurer := prober.measurer
+		var stages agentapi.ProbeDiagnostics
+		measurer.StageDone = stages.RecordStage
+		metrics, err := measurer.MeasureVLESS(ctx, address, vlessFlow(request.Payload))
 		if contextErr := ctx.Err(); contextErr != nil {
-			return agentapi.ProbeResponse{}, contextErr
+			return agentapi.ProbeResponse{Diagnostics: &stages}, contextErr
 		}
 		if err != nil {
-			return candidateProbeFailure(request.CandidateID, "full_probe_failed"), nil
+			return agentapi.ProbeResponse{Diagnostics: &stages}, err
 		}
-		return prober.fullProbeResponse(request.CandidateID, metrics, health.ProtocolVLESS), nil
+		response := prober.fullProbeResponse(request.CandidateID, metrics, health.ProtocolVLESS)
+		if !response.Success {
+			response.Diagnostics = &stages
+		}
+		return response, nil
 	}
 	availability := prober.startAvailabilityCheck(ctx, request.CandidateID, address)
 	observation := prober.liveness.Observe(ctx, address)

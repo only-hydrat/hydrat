@@ -286,6 +286,9 @@ func (monitor *QoEMonitor) requestedQoEControls(now time.Time, candidates map[st
 		}
 	}
 	monitor.mu.Unlock()
+	if len(requests) == 0 {
+		return nil
+	}
 	sort.Strings(requests)
 	ids := make([]string, 0, len(candidates))
 	for id := range candidates {

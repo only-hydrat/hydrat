@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 )
 
@@ -92,43 +93,70 @@ func saveCandidateHealthTx(ctx context.Context, executor sqlExecutor, health Can
 	return err
 }
 
-func (store *Store) ListCandidateHealth(ctx context.Context) ([]CandidateHealth, error) {
-	rows, err := store.db.QueryContext(ctx, `
+const healthSelect = `
         SELECT h.candidate_id, h.score, h.tcp_qualified, h.udp_qualified,
                h.available, h.latency_ms, h.throughput_mbps, h.updated_at,
-		       h.active_observed_at, h.active_success,
-		       h.active_applied_seq, h.failure_generation,
-		       h.active_failure_generation, h.active_hard_failure
+               h.active_observed_at, h.active_success, h.active_result_seq,
+               h.active_applied_seq, h.failure_generation,
+               h.active_failure_generation, h.active_hard_failure
         FROM candidate_health h
-        WHERE h.observation_placeholder = 0
-        ORDER BY h.score DESC, h.candidate_id
-    `)
+        WHERE h.observation_placeholder = 0`
+
+type healthRecord struct {
+	CandidateHealth
+	resultSeq, appliedSeq, generation, activeGeneration int64
+}
+
+func (h *healthRecord) scan(row *sql.Rows) error {
+	*h = healthRecord{}
+	var updated int64
+	var observed sql.NullInt64
+	if err := row.Scan(
+		&h.CandidateID, &h.Score, &h.TCPQualified, &h.UDPQualified, &h.Available,
+		&h.LatencyMS, &h.ThroughputMbps, &updated, &observed, &h.ActiveSuccess,
+		&h.resultSeq, &h.appliedSeq, &h.generation, &h.activeGeneration, &h.ActiveHardFailure,
+	); err != nil {
+		return err
+	}
+	h.UpdatedAt = time.Unix(updated, 0)
+	if observed.Valid {
+		h.ActiveObservedAt = time.UnixMilli(observed.Int64)
+	}
+	h.ActiveCurrent = observed.Valid && h.appliedSeq > 0 && h.generation == h.activeGeneration
+	return nil
+}
+
+func (store *Store) ListCandidateHealth(ctx context.Context) ([]CandidateHealth, error) {
+	return store.listHealth(ctx, healthSelect+" ORDER BY h.score DESC,h.candidate_id")
+}
+
+func (store *Store) CandidateHealthByIDs(ctx context.Context, ids []string) ([]CandidateHealth, error) {
+	if len(ids) == 0 {
+		return nil, ctx.Err()
+	}
+	if len(ids) == 1 {
+		return store.listHealth(ctx, healthSelect+" AND h.candidate_id=?", ids[0])
+	}
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	return store.listHealth(ctx, healthSelect+" AND h.candidate_id IN (SELECT value FROM json_each(?))", string(data))
+}
+
+func (store *Store) listHealth(ctx context.Context, query string, args ...any) ([]CandidateHealth, error) {
+	rows, err := store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := make([]CandidateHealth, 0)
+	result := make([]CandidateHealth, 0, len(args))
+	var h healthRecord
 	for rows.Next() {
-		var health CandidateHealth
-		var updated int64
-		var activeObserved sql.NullInt64
-		var activeAppliedSeq int64
-		var failureGeneration, activeFailureGeneration int64
-		if err := rows.Scan(&health.CandidateID, &health.Score, &health.TCPQualified, &health.UDPQualified,
-			&health.Available, &health.LatencyMS, &health.ThroughputMbps, &updated,
-			&activeObserved, &health.ActiveSuccess,
-			&activeAppliedSeq, &failureGeneration,
-			&activeFailureGeneration, &health.ActiveHardFailure); err != nil {
+		if err := h.scan(rows); err != nil {
 			return nil, err
 		}
-		health.UpdatedAt = time.Unix(updated, 0)
-		if activeObserved.Valid {
-			health.ActiveObservedAt = time.UnixMilli(activeObserved.Int64)
-		}
-		health.ActiveCurrent = activeObserved.Valid &&
-			activeAppliedSeq > 0 &&
-			failureGeneration == activeFailureGeneration
-		result = append(result, health)
+		result = append(result, h.CandidateHealth)
 	}
 	return result, rows.Err()
 }

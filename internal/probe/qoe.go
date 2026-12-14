@@ -89,6 +89,7 @@ type QoEMeasurer struct {
 }
 
 type qoeRequestResult struct {
+	failedPhase      string
 	statusCode       int
 	bytes            int64
 	ttfb             time.Duration
@@ -144,7 +145,7 @@ func NewQoEMeasurer(config QoEMeasurerConfig) *QoEMeasurer {
 		Applications   string
 		Deadline       time.Duration
 		NativeTelegram string
-	}{"hydrat-http-qoe-v2", config.Endpoint, config.SampleBytes, dnsResolvers, config.ApplicationPolicy, config.Deadline, nativeEndpoint})
+	}{"hydrat-http-qoe-v3", config.Endpoint, config.SampleBytes, dnsResolvers, config.ApplicationPolicy, config.Deadline, nativeEndpoint})
 	policyDigest := sha256.Sum256(encodedPolicy)
 	return &QoEMeasurer{
 		clientFactory:      config.ClientFactory,
@@ -201,7 +202,11 @@ func (measurer *QoEMeasurer) MeasureAvailability(
 	candidateID string,
 	socksAddress string,
 ) qoe.Observation {
-	observation := qoe.Observation{At: measurer.now()}
+	return measurer.checkAvailability(ctx, candidateID, socksAddress, measurer.now())
+}
+
+func (measurer *QoEMeasurer) checkAvailability(ctx context.Context, candidateID, socksAddress string, at time.Time) qoe.Observation {
+	observation := qoe.Observation{At: at}
 	if len(measurer.dnsResolvers) == 0 || measurer.dnsRouteCheck == nil {
 		observation.Infrastructure = true
 		observation.ErrorCode = qoeDNSUnavailable
@@ -256,41 +261,24 @@ func (measurer *QoEMeasurer) measure(
 	candidateID string,
 	socksAddress string,
 	udpCheck func(context.Context, string) bool,
-) qoe.Observation {
+) (resultObservation qoe.Observation) {
 	at := measurer.now()
 	observation := qoe.Observation{At: at, ComparisonPolicy: measurer.comparisonPolicy}
 	ctx, cancel := context.WithTimeout(ctx, measurer.deadline)
 	defer cancel()
 
 	if len(measurer.dnsResolvers) > 0 && measurer.dnsRouteCheck != nil {
-		resolver, resolverErr := dataplane.SelectDNSResolver(candidateID, measurer.dnsResolvers)
-		if resolverErr != nil {
-			observation.Infrastructure = true
-			observation.ErrorCode = qoeDNSUnavailable
-			return observation
-		}
-		dnsCtx, dnsCancel := context.WithTimeout(ctx, dnsGateDeadline)
-		dnsErr := measurer.dnsRouteCheck(dnsCtx, socksAddress, resolver)
-		dnsCancel()
-		if dnsErr != nil {
-			if ctx.Err() != nil {
-				observation.Infrastructure = true
-				observation.ErrorCode = qoeMeasurementCanceled
-				return observation
+		// DNS is auxiliary. Run the existing availability check alongside HTTP,
+		// and join before releasing the slot. Only shared failures invalidate
+		// the result: client DNS exits directly through the gateway.
+		dns := make(chan qoe.Observation, 1)
+		go func() { dns <- measurer.checkAvailability(ctx, candidateID, socksAddress, at) }()
+		defer func() {
+			if check := <-dns; check.Infrastructure {
+				check.ComparisonPolicy = measurer.comparisonPolicy
+				resultObservation = check
 			}
-			if localSOCKSDialFailure(dnsErr, socksAddress) {
-				observation.Infrastructure = true
-				observation.ErrorCode = qoeProxyUnavailable
-				return observation
-			}
-			if !measurer.anyDNSDirectHealthy(ctx, resolver) {
-				observation.Infrastructure = true
-				observation.ErrorCode = qoeDNSUnavailable
-				return observation
-			}
-			// Client DNS exits directly from the gateway. Proxy-only DNS failure
-			// does not prove this candidate cannot serve HTTPS traffic.
-		}
+		}()
 	}
 	var udpResult <-chan bool
 	udpCancel := func() {}
@@ -330,6 +318,9 @@ func (measurer *QoEMeasurer) measure(
 	if !endpointCheck.OK {
 		endpointCheck.Code = "body"
 		if result.err != nil {
+			if result.failedPhase != "" {
+				endpointCheck.Phase = result.failedPhase
+			}
 			endpointCheck.Code = "transport"
 			if classifyQoERouteError(result.err) == qoeRouteTimeout {
 				endpointCheck.Code = "timeout"
@@ -647,9 +638,10 @@ func (measurer *QoEMeasurer) request(
 	if client == nil {
 		client = http.DefaultClient
 	}
+	request, phase := traceHTTPPhase(request)
 	response, err := client.Do(request)
 	if err != nil {
-		return qoeRequestResult{err: err}
+		return qoeRequestResult{err: err, failedPhase: phase()}
 	}
 	if response == nil || response.Body == nil {
 		if response != nil && response.Body != nil {

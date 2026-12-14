@@ -21,6 +21,49 @@ import (
 	"github.com/only-hydrat/hydrat/internal/qoe"
 )
 
+func TestQoETimeoutReportsTLSBeforeHeaders(t *testing.T) {
+	client := &http.Client{Transport: qoeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.TLSHandshakeStart != nil {
+			trace.TLSHandshakeStart()
+		}
+		return nil, context.DeadlineExceeded
+	})}
+	m := NewQoEMeasurer(QoEMeasurerConfig{ClientFactory: func(string) *http.Client { return client }, UDPCheck: func(context.Context, string) bool { return true }})
+	got := m.Measure(t.Context(), "route", "local")
+	if got.ErrorCode != qoe.ReasonRouteTimeout || len(got.ApplicationChecks) != 1 || got.ApplicationChecks[0].Phase != "tls" {
+		t.Fatalf("timeout phase: %+v", got)
+	}
+}
+
+func TestQoEHTTPSStartsBeforeAuxiliaryDNSCompletes(t *testing.T) {
+	started := make(chan struct{})
+	var delayed atomic.Bool
+	client := qoeSuccessClient()
+	base := client.Transport
+	client.Transport = qoeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		return base.RoundTrip(r)
+	})
+	m := NewQoEMeasurer(QoEMeasurerConfig{
+		ClientFactory: func(string) *http.Client { return client }, SampleBytes: 65536,
+		UDPCheck:    func(context.Context, string) bool { return true },
+		DNSResolver: "1.1.1.1", DNSRouteCheck: func(ctx context.Context, _, _ string) error {
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				delayed.Store(true)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		},
+	})
+	got := m.Measure(t.Context(), "route", "local")
+	if delayed.Load() || !got.Success || got.TTFB >= time.Second {
+		t.Fatalf("DNS delayed transfer: %+v", got)
+	}
+}
+
 func TestQoEMeasurerReturnsTTFBAndSustainedThroughput(t *testing.T) {
 	clock := newStepClock(
 		time.Unix(1_800_000_000, 0),

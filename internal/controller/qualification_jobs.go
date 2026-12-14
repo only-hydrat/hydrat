@@ -747,6 +747,9 @@ func (service QualificationService) recordProbeResult(
 		result.job.candidate.Kind == sources.KindVLESS && available && !udpQualified
 	transition.Score = score
 	transition.ErrorCode = errorCode
+	if !available && result.response.Diagnostics != nil && result.job.candidate.Kind == sources.KindVLESS {
+		_, transition.SafeErrorMessage = agentapi.ProbeFailureDetails(result.response, nil)
+	}
 	sample := store.ProbeSample{
 		CandidateID:     result.job.candidate.ID,
 		Success:         available,

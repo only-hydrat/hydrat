@@ -16,7 +16,7 @@ const (
 	// child-exit and readiness failures still recycle the managed process.
 	UnlimitedProbes = ^uint64(0)
 
-	defaultMaxProbes        = uint64(250)
+	defaultMaxProbes        = uint64(500)
 	defaultMaxRSSBytes      = int64(256 * 1024 * 1024)
 	defaultMaxFDs           = 512
 	defaultDrainTimeout     = 25 * time.Second
