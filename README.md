@@ -28,7 +28,7 @@ Hydrat проверяет VLESS-подписки и Tor-мосты, выбира
 
 | Платформа | Скачать | Установка |
 | --- | --- | --- |
-| Android 10+ · arm64 | [APK](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.4/Hydrat-android-arm64-0.1.4.apk) | [Инструкция](app/android/README.md) |
+| Android 10+ · arm64 | [APK](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.5/Hydrat-android-arm64-0.1.5.apk) | [Инструкция](app/android/README.md) |
 | Windows 10/11 · x64 | [MSI](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/Hydrat-windows-x64-0.1.3.msi) · [ZIP](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/Hydrat-windows-x64-0.1.3.zip) | [Инструкция](app/native/cmd/windows/README.md) |
 | Debian и Ubuntu · amd64 | [DEB](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/hydrat-app_0.1.3_amd64.deb) | [Инструкция](app/linux/README.md) |
 
@@ -36,7 +36,7 @@ Hydrat проверяет VLESS-подписки и Tor-мосты, выбира
 
 Откройте **Настройки → Обновления**, чтобы проверить версию. Если доступно обновление, Hydrat предложит установщик для вашей системы. Установка выполняется вручную.
 
-[Android 0.1.4 и контрольная сумма](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.4) · [Windows / Linux 0.1.3](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.3)
+[Android 0.1.5 и контрольная сумма](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.5) · [Windows / Linux 0.1.3](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.3)
 
 ## Возможности
 

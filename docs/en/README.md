@@ -28,7 +28,7 @@ Install Hydrat, add sources under **Подключения** (Connections), and 
 
 | Platform | Download | Setup |
 | --- | --- | --- |
-| Android 10+ · arm64 | [APK](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.4/Hydrat-android-arm64-0.1.4.apk) | [Guide](../../app/android/README.md) |
+| Android 10+ · arm64 | [APK](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.5/Hydrat-android-arm64-0.1.5.apk) | [Guide](../../app/android/README.md) |
 | Windows 10/11 · x64 | [MSI](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/Hydrat-windows-x64-0.1.3.msi) · [ZIP](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/Hydrat-windows-x64-0.1.3.zip) | [Guide](../../app/native/cmd/windows/README.md) |
 | Debian and Ubuntu · amd64 | [DEB](https://github.com/only-hydrat/hydrat/releases/download/app-v0.1.3/hydrat-app_0.1.3_amd64.deb) | [Guide](../../app/linux/README.md) |
 
@@ -36,7 +36,7 @@ Control the VPN from Quick Settings on Android or the system tray on Windows and
 
 Open **Settings → Updates** to check your version. When an update is available, Hydrat offers a download for your platform. Install it manually.
 
-[Android 0.1.4 and checksum](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.4) · [Windows / Linux 0.1.3](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.3)
+[Android 0.1.5 and checksum](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.5) · [Windows / Linux 0.1.3](https://github.com/only-hydrat/hydrat/releases/tag/app-v0.1.3)
 
 ## Features
 
