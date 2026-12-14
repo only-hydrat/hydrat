@@ -222,7 +222,7 @@ func TestLoadAppliesHydratV2Defaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Inventory.MaxCandidates != 10_000 || loaded.Inventory.WorkingPoolSize != 200 {
+	if loaded.Inventory.MaxCandidates != 0 || loaded.Inventory.WorkingPoolSize != 200 {
 		t.Fatalf("inventory defaults = %+v", loaded.Inventory)
 	}
 	if loaded.Inventory.RetirementGrace != 15*time.Minute ||
@@ -542,6 +542,7 @@ func TestLoadRejectsUnknownAndUnsafeValues(t *testing.T) {
 		"zero workers":           "probes:\n  full_workers: 0\n",
 		"zero Tor deadline":      "probes:\n  tor_fast_deadline: 0s\n",
 		"pool exceeds inventory": "inventory:\n  max_candidates: 10\n  working_pool_size: 11\n",
+		"negative inventory":     "inventory:\n  max_candidates: -1\n",
 		"zero retirement grace":  "inventory:\n  retirement_grace: 0s\n",
 		"zero retired retention": "inventory:\n  retired_retention: 0s\n",
 	}
@@ -769,9 +770,20 @@ func TestProductionYAMLUsesFixedProbeRuntimeBoundary(t *testing.T) {
 	}
 }
 
+func TestExtendedProbeRuntimeKeepsResourceLimits(t *testing.T) {
+	c := Defaults()
+	c.ProbeRuntime.MaxProbes = 500
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.ProbeRuntime.MaxRSSMiB++
+	if err := c.Validate(); err == nil {
+		t.Fatal("extended count disabled RSS protection")
+	}
+}
 func TestLoadRejectsProbeRuntimeBoundaryOverride(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yml")
-	if err := os.WriteFile(path, []byte("probe_runtime:\n  max_probes: 500\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("probe_runtime:\n  max_probes: 501\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "probe_runtime.max_probes") {

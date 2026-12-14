@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log"
 	"sort"
 	"time"
 
@@ -383,12 +384,25 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 	}
 	return runConcurrentQualificationLanes(
 		ctx,
-		func(laneCtx context.Context) error {
+		func(laneCtx context.Context) (laneErr error) {
 			if service.MobileReserves > 0 {
 				return service.runMobileVLESS(laneCtx, vlessCandidates, candidates, now)
 			}
-			fullJobs, err := service.discoveryJobs(
-				laneCtx, vlessCandidates, now, tournament.ProbeFull,
+			started := time.Now()
+			defer func() {
+				log.Printf("qualification lane=vless elapsed_ms=%d ok=%t", time.Since(started).Milliseconds(), laneErr == nil)
+			}()
+			defer func() {
+				if laneErr == nil || errors.Is(laneErr, errBackgroundQualificationDeferred) {
+					_, laneErr = service.updateWorkingPool(laneCtx, nil, now)
+				}
+			}()
+			probeStates, err := service.Store.ListCandidateProbeStates(laneCtx)
+			if err != nil {
+				return err
+			}
+			fullJobs, err := service.discoveryJobsWithStates(
+				laneCtx, vlessCandidates, now, tournament.ProbeFull, probeStates,
 			)
 			if err != nil {
 				return err
@@ -404,16 +418,13 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 				udpQualified[row.CandidateID] = row.UDPQualified
 				healthByID[row.CandidateID] = row
 			}
-			probeStates, err := service.Store.ListCandidateProbeStates(laneCtx)
-			if err != nil {
-				return err
-			}
 			for _, state := range probeStates {
 				if state.Status == store.CandidateUnknown || state.Status == store.CandidatePreflight {
 					row := healthByID[state.CandidateID]
 					cachedTCP[state.CandidateID] = row.Available && row.TCPQualified
 				}
 			}
+			logQualificationCoverage(vlessCandidates, probeStates)
 			promotionJobs := make([]qualificationJob, 0, len(fullJobs))
 			attemptedPromotions := make(map[string]struct{})
 			for _, job := range fullJobs {
@@ -436,23 +447,25 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 			); err != nil {
 				return err
 			}
-			confirmationJobs, err := service.discoveryJobs(
-				laneCtx, vlessCandidates, now, tournament.ProbeFull,
-			)
-			if err != nil {
-				return err
-			}
-			confirmations := confirmationJobs[:0]
-			for _, job := range confirmationJobs {
-				_, attempted := attemptedPromotions[job.candidate.Fingerprint]
-				if attempted && job.oneSuccess {
-					confirmations = append(confirmations, job)
+			if len(promotionJobs) > 0 {
+				confirmationJobs, err := service.discoveryJobs(
+					laneCtx, vlessCandidates, now, tournament.ProbeFull,
+				)
+				if err != nil {
+					return err
 				}
-			}
-			if err := service.runProbeJobs(
-				laneCtx, now, confirmations, tournament.ProbeFull, service.FullWorkers,
-			); err != nil {
-				return err
+				confirmations := confirmationJobs[:0]
+				for _, job := range confirmationJobs {
+					_, attempted := attemptedPromotions[job.candidate.Fingerprint]
+					if attempted && job.oneSuccess {
+						confirmations = append(confirmations, job)
+					}
+				}
+				if err := service.runProbeJobs(
+					laneCtx, now, confirmations, tournament.ProbeFull, service.FullWorkers,
+				); err != nil {
+					return err
+				}
 			}
 			fastJobs, err := service.discoveryJobs(
 				laneCtx, vlessCandidates, now, tournament.ProbeFast,
@@ -478,7 +491,7 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 			); err != nil {
 				return err
 			}
-			for confirmation := 0; confirmation < 2; confirmation++ {
+			for confirmation := 0; len(udpRecovery) > 0 && confirmation < 2; confirmation++ {
 				recoveryJobs, err := service.discoveryJobs(
 					laneCtx, vlessCandidates, now, tournament.ProbeFull,
 				)
@@ -498,8 +511,9 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 					return err
 				}
 			}
+			selectedFast := qualificationDiscoveryBatch(remainingFast, tournament.ProbeFast, fastExplorationLimit)
 			if err := service.runProbeJobs(
-				laneCtx, now, fairProbeJobs(remainingFast, fastExplorationLimit), tournament.ProbeFast, service.FastWorkers,
+				laneCtx, now, selectedFast, tournament.ProbeFast, service.FastWorkers,
 			); err != nil {
 				return err
 			}
@@ -518,19 +532,14 @@ func (service QualificationService) runAgent(ctx context.Context, now time.Time)
 					remaining = append(remaining, job)
 				}
 			}
-			if err := service.runProbeJobs(
-				laneCtx, now, fairProbeJobs(remaining, fullExplorationLimit), tournament.ProbeFull, service.FullWorkers,
-			); err != nil {
-				return err
-			}
-			currentCandidates, err := service.Store.ListCandidates(laneCtx, "")
-			if err != nil {
-				return err
-			}
-			_, err = service.updateWorkingPool(laneCtx, currentCandidates, now)
-			return err
+			selectedFull := qualificationDiscoveryBatch(remaining, tournament.ProbeFull, fullExplorationLimit)
+			return service.runFullWithDiscovery(laneCtx, now, selectedFull, remainingFast, selectedFast, fastExplorationLimit)
 		},
 		func(laneCtx context.Context) error {
+			started := time.Now()
+			if service.MobileReserves == 0 {
+				defer func() { log.Printf("qualification lane=tor elapsed_ms=%d", time.Since(started).Milliseconds()) }()
+			}
 			return service.runTorCandidates(
 				laneCtx, torCandidates, candidates, now,
 			)

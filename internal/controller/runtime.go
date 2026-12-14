@@ -764,7 +764,16 @@ func (runtime Runtime) Start(ctx context.Context) error {
 				if result.err != nil && !expectedRuntimeStop(result.err) &&
 					errors.Is(result.err, ErrActiveCriticalCoverageExceeded) {
 					markCapacityUnready(result.err)
-					if retryActiveCriticalCoverage(result.err) {
+					if shareReserveRetry(result.reason, result.err) {
+						// Only coalesce timer retries. New pool, QoE and lifecycle signals
+						// still wake placement immediately. Never postpone a live timer.
+						if result.reason != PlacementStartupNormalization {
+							clearRetry(result.reason)
+						}
+						if retries[PlacementStartupNormalization].timer == nil {
+							scheduleRetry(PlacementStartupNormalization, nil)
+						}
+					} else if retryActiveCriticalCoverage(result.err) {
 						scheduleRetry(result.reason, result.event)
 					} else {
 						clearRetry(result.reason)

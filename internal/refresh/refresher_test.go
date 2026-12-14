@@ -19,6 +19,50 @@ import (
 	"github.com/only-hydrat/hydrat/internal/xrayconfig"
 )
 
+func TestPublicRefreshImportsWholeFeedOrKeepsLastSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db := refreshStore(t)
+	feed := sources.SuggestedPublicSubscriptions()[0]
+	if _, err := db.ImportSources(ctx, []sources.PreviewItem{feed}); err != nil {
+		t.Fatal(err)
+	}
+	id := "src_" + feed.Fingerprint
+	body := candidateSubscription(201)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	ref := New(db, client, 0, 201)
+	if err := ref.Source(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.ListCandidates(ctx, id)
+	if err != nil || len(before) != 201 {
+		t.Fatalf("imported %d of 201, err=%v", len(before), err)
+	}
+	body = candidateSubscription(202)
+	if err := ref.Source(ctx, id); err == nil || !strings.Contains(err.Error(), "inventory limit") {
+		t.Fatalf("want explicit inventory limit error, got %v", err)
+	}
+	after, err := db.ListCandidates(ctx, id)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("failed refresh changed inventory, err=%v", err)
+	}
+	if err := New(db, client, 0).Source(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	all, err := db.ListCandidates(ctx, id)
+	if err != nil || len(all) != 202 {
+		t.Fatalf("uncapped refresh imported %d of 202, err=%v", len(all), err)
+	}
+}
+
+func TestDefaultRefreshLimits(t *testing.T) {
+	ref := New(nil, nil, 0)
+	if ref.inventoryLimit != 0 || ref.maxBody != 16<<20 {
+		t.Fatalf("inventory=%d body=%d", ref.inventoryLimit, ref.maxBody)
+	}
+}
+
 func TestRefreshDrainsEveryMissingCandidateIncludingWarmTorWithoutDeleting(t *testing.T) {
 	ctx := context.Background()
 	payload := "vless://one@example.net:443?security=tls#one\n" +
@@ -599,7 +643,7 @@ func refreshStore(t *testing.T) *store.Store {
 	return database
 }
 
-func TestFullPublicInventoryExpandsSavedCatalogAndPreservesOtherImports(t *testing.T) {
+func TestUnlimitedInventoryExpandsSavedCatalogAndPreservesOtherImports(t *testing.T) {
 	ctx := context.Background()
 	database := refreshStore(t)
 	feeds := sources.SuggestedPublicSubscriptions()
@@ -629,12 +673,20 @@ func TestFullPublicInventoryExpandsSavedCatalogAndPreservesOtherImports(t *testi
 			}
 		}
 	}
-	refreshAll(New(database, client, 1<<20, 240))
+	// Recreate the three previously imported entries per feed on an older device.
+	for _, feed := range feeds {
+		full := publicBodies[feed.Payload]
+		publicBodies[feed.Payload] = strings.Join(strings.Split(full, "\n")[:3], "\n")
+		if err := New(database, client, 1<<20).Source(ctx, "src_"+feed.Fingerprint); err != nil {
+			t.Fatal(err)
+		}
+		publicBodies[feed.Payload] = full
+	}
 	before, err := database.ListCandidates(ctx, "")
 	if err != nil || len(before) != 24 {
 		t.Fatalf("legacy inventory = %d, %v", len(before), err)
 	}
-	mobile := New(database, client, 1<<20, 240).WithFullPublicInventory()
+	mobile := New(database, client, 0)
 	refreshAll(mobile)
 	rows, err := database.ListCandidates(ctx, "")
 	if err != nil || len(rows) != 90*len(feeds) {

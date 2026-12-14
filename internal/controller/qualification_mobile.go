@@ -84,7 +84,7 @@ func (service QualificationService) runMobileVLESS(ctx context.Context, candidat
 			workers = min(service.FastWorkers, mobileBackgroundWorkers)
 		}
 	}
-	pending := fairProbeJobs(interleaveProbeJobsByFailureDomain(fastJobs), budget)
+	pending := boundedProbeJobs(interleaveProbeJobsByFailureDomain(fastJobs), budget, budget)
 	if background && len(pending) > budget {
 		pending = pending[:budget]
 	}
@@ -157,7 +157,7 @@ func (service QualificationService) discoverMobileRoutes(ctx context.Context, no
 	return runConcurrentQualificationLanes(searchCtx,
 		func(laneCtx context.Context) error {
 			defer close(ready)
-			err := service.runProbeJobsObserved(laneCtx, now, pending, tournament.ProbeFast, workers,
+			_, err := service.runProbePassObserved(laneCtx, now, pending, tournament.ProbeFast, workers, false,
 				func(result qualificationResult, state store.CandidateProbeState, at time.Time) error {
 					if stopWhenInstalled && service.MobileRouteInstalled() {
 						stopSearch()

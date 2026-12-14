@@ -59,6 +59,29 @@ func TestMeasurerUsesRealQUICForVLESSUDPQualification(t *testing.T) {
 	}
 }
 
+func TestMeasurerConfirmsOneFailedLivenessTarget(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: gateRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		if request.URL.Host == "cp.cloudflare.com" {
+			calls++
+			if calls == 1 {
+				status = http.StatusServiceUnavailable
+			}
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(nil)), Header: make(http.Header)}, nil
+	})}
+	measurer := Measurer{
+		ClientFactory: func(string) *http.Client { return client },
+		MTProtoCheck:  func(context.Context, string) bool { return true },
+		UDPCheck:      func(context.Context, string) bool { return true },
+	}
+	metrics, err := measurer.MeasureVLESS(context.Background(), "", "")
+	if err != nil || calls != 2 || metrics.SuccessRatio != 1 || metrics.PacketDropRatio != 0 {
+		t.Fatalf("calls=%d metrics=%+v err=%v", calls, metrics, err)
+	}
+}
+
 func TestMeasurerUsesFlowAppropriateUDPProbe(t *testing.T) {
 	for _, test := range []struct {
 		name     string

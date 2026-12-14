@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/only-hydrat/hydrat/internal/proberuntime"
@@ -82,6 +83,31 @@ func TestProbeClientPreservesStructuredInfrastructureHTTPFailures(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestWaitingBatchObservesRecoveryWithinBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		checks := 0
+		client := newClientWithHTTP(&http.Client{Transport: clientRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/v1/health" {
+				t.Fatal(r.URL.Path)
+			}
+			checks++
+			status := "draining"
+			if time.Since(start) >= 16*time.Second {
+				status = "ready"
+			}
+			body := fmt.Sprintf(`{"probe_runtime":{"status":%q}}`, status)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})})
+		client.pauseBackgroundProbes()
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		defer cancel()
+		if !client.WaitForBackgroundProbes(ctx) || checks > 5 || time.Since(start) < 16*time.Second {
+			t.Fatalf("recovery at 16s, waited %v, checks=%d", time.Since(start), checks)
+		}
+	})
 }
 
 func TestBackgroundRuntimeBackoffRecoversWithoutBlockingCriticalProbes(t *testing.T) {

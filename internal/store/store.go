@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/only-hydrat/hydrat/internal/secretbox"
 	"github.com/only-hydrat/hydrat/internal/sources"
@@ -15,8 +16,9 @@ import (
 )
 
 type Store struct {
-	db  *sql.DB
-	box *secretbox.Box
+	db     *sql.DB
+	box    *secretbox.Box
+	egress atomic.Pointer[EgressIndex]
 }
 
 const (

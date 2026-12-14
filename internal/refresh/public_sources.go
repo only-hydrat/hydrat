@@ -13,18 +13,9 @@ import (
 	"time"
 
 	"github.com/only-hydrat/hydrat/internal/sources"
-	"github.com/only-hydrat/hydrat/internal/store"
 )
 
-var (
-	errPublicInventoryLimit = errors.New("public candidate budget is full or all candidates are already imported")
-	sharedAddressSpace      = netip.MustParsePrefix("100.64.0.0/10")
-)
-
-const (
-	maxPublicCandidatesPerSource = 64
-	maxPublicCandidates          = 200
-)
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
 func isPublicSource(kind sources.Kind) bool {
 	return kind == sources.KindPublicSubscription
@@ -136,43 +127,4 @@ func publicRepositoryEndpoint(link string) bool {
 	}
 	return strings.Contains(host, ".") && !strings.HasSuffix(host, ".localhost") &&
 		!strings.HasSuffix(host, ".local") && !strings.HasSuffix(host, ".internal")
-}
-
-func (refresher *Refresher) limitPublicCandidates(ctx context.Context, sourceID string, incoming []store.CandidateInput, existing []store.Candidate, otherFingerprints map[string]bool) ([]store.CandidateInput, error) {
-	listed, err := refresher.store.ListSources(ctx)
-	if err != nil {
-		return nil, err
-	}
-	publicSources := make(map[string]bool)
-	for _, source := range listed {
-		if isPublicSource(source.Kind) && source.Enabled {
-			publicSources[source.ID] = true
-		}
-	}
-	otherPublicCount := 0
-	for _, candidate := range existing {
-		if candidate.SourceID != sourceID && publicSources[candidate.SourceID] {
-			otherPublicCount++
-		}
-	}
-	budget := min(maxPublicCandidates, max(1, refresher.inventoryLimit/10))
-	sourceCount := max(1, len(publicSources))
-	perSource := min(maxPublicCandidatesPerSource, (budget+sourceCount-1)/sourceCount)
-	limit := min(perSource, budget-otherPublicCount, refresher.inventoryLimit-len(otherFingerprints))
-	if limit <= 0 {
-		return nil, errPublicInventoryLimit
-	}
-	limited := make([]store.CandidateInput, 0, min(limit, len(incoming)))
-	for _, candidate := range incoming {
-		if !otherFingerprints[candidate.Fingerprint] {
-			limited = append(limited, candidate)
-			if len(limited) == limit {
-				break
-			}
-		}
-	}
-	if len(limited) == 0 {
-		return nil, errPublicInventoryLimit
-	}
-	return limited, nil
 }

@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/only-hydrat/hydrat/internal/agentapi"
+	"github.com/only-hydrat/hydrat/internal/health"
 	"github.com/only-hydrat/hydrat/internal/qoe"
 	"github.com/only-hydrat/hydrat/internal/sources"
 	"github.com/only-hydrat/hydrat/internal/store"
@@ -34,19 +36,20 @@ type QoEProbeAgent interface {
 }
 
 type QoEMonitor struct {
-	Store             *store.Store
-	Agent             QoEProbeAgent
-	Profiles          ProfileProvider
-	Policy            qoe.Policy
-	ActiveInterval    time.Duration
-	IdleInterval      time.Duration
-	DegradedInterval  time.Duration
-	Retention         time.Duration
-	Workers           int
-	StandbyCandidates int
-	Trigger           chan<- struct{}
-	Now               func() time.Time
-	SyncActivity      func(context.Context, time.Time) error
+	SkipReserveDiagnostics bool
+	Store                  *store.Store
+	Agent                  QoEProbeAgent
+	Profiles               ProfileProvider
+	Policy                 qoe.Policy
+	ActiveInterval         time.Duration
+	IdleInterval           time.Duration
+	DegradedInterval       time.Duration
+	Retention              time.Duration
+	Workers                int
+	StandbyCandidates      int
+	Trigger                chan<- struct{}
+	Now                    func() time.Time
+	SyncActivity           func(context.Context, time.Time) error
 
 	runMu sync.Mutex
 	mu    sync.Mutex
@@ -65,6 +68,7 @@ type QoEMonitor struct {
 	controlRequests    map[string]time.Time
 	comparisonVersion  uint64
 	lastOnionReconcile time.Time
+	lastReserveCheck   time.Time
 	singleWorkerOnion  bool
 }
 
@@ -83,11 +87,15 @@ type qoeProbeJob struct {
 	candidate     store.Candidate
 	control       bool
 	onionInstance string
+	reserveCheck  bool
 }
 
 func (job qoeProbeJob) key() string {
 	if job.onionInstance != "" {
 		return job.candidate.ID + "\x00onion"
+	}
+	if job.reserveCheck {
+		return job.candidate.ID + "\x00reserve_check"
 	}
 	return job.candidate.ID
 }
@@ -457,6 +465,14 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 	if onionJob != nil {
 		jobs = append(jobs, *onionJob)
 	}
+	if !monitor.SkipReserveDiagnostics && len(jobs) < monitor.workerCount() && !now.Before(monitor.lastReserveCheck.Add(defaultQoEIdleInterval)) {
+		candidate := monitor.selectReserveCheck(now, candidates, assigned, probeByID, healthByID, qoeByID)
+		check := qoeProbeJob{candidate: candidate, reserveCheck: true}
+		if candidate.ID != "" && !seen[candidate.ID] && monitor.reserve(check.key(), now, qoe.EvidenceMaxAge, time.Time{}) {
+			monitor.lastReserveCheck = now
+			jobs = append(jobs, check)
+		}
+	}
 	if err := monitor.runSelected(ctx, now, jobs); err != nil {
 		return err
 	}
@@ -464,6 +480,46 @@ func (monitor *QoEMonitor) Run(ctx context.Context, now time.Time) error {
 		return monitor.advanceOnionExploration(ctx, now, *onionJob)
 	}
 	return nil
+}
+
+// Check score-only rejections when the pool lacks two independent UDP routes.
+// A sample taken here is diagnostic and cannot change routing eligibility.
+func (monitor *QoEMonitor) selectReserveCheck(now time.Time, candidates []store.Candidate, assigned map[string]bool, probes map[string]store.CandidateProbeState, healthByID map[string]store.CandidateHealth, quality map[string]qoe.State) store.Candidate {
+	domains := make(map[string]bool)
+	for _, candidate := range candidates {
+		if candidate.Kind != sources.KindVLESS || candidate.Lifecycle != store.CandidateLifecycleActive || candidate.FailureDomain == "" {
+			continue
+		}
+		p, h := probes[candidate.ID], healthByID[candidate.ID]
+		if p.Status == store.CandidateQualified && p.InWorkingPool && !p.Stale && !p.Draining &&
+			!h.ActiveHardFailure && h.Available && h.UDPQualified && quality[candidate.ID].Status != qoe.StatusDegraded {
+			domains[candidate.FailureDomain] = true
+		}
+	}
+	if len(domains) >= 2 {
+		return store.Candidate{}
+	}
+	var best store.Candidate
+	var bestAttempt time.Time
+	for _, candidate := range candidates {
+		if candidate.Kind != sources.KindVLESS || candidate.Lifecycle != store.CandidateLifecycleActive ||
+			candidate.FailureDomain == "" || domains[candidate.FailureDomain] || assigned[candidate.ID] {
+			continue
+		}
+		p, h := probes[candidate.ID], healthByID[candidate.ID]
+		if p.LastErrorCode != "score_too_low" || p.BannedUntil.After(now) || h.TCPQualified ||
+			h.Score < 75 || h.Score >= health.DefaultMinVLESSScore || !activeObservationFresh(now, h.UpdatedAt, qoe.EvidenceMaxAge) {
+			continue
+		}
+		check := qoeProbeJob{candidate: candidate, reserveCheck: true}
+		last := monitor.lastAttemptAt(check.key(), time.Time{}, now)
+		if last.IsZero() || !now.Before(last.Add(qoe.EvidenceMaxAge)) {
+			if best.ID == "" || last.Before(bestAttempt) || last.Equal(bestAttempt) && h.Score > healthByID[best.ID].Score {
+				best, bestAttempt = candidate, last
+			}
+		}
+	}
+	return best
 }
 
 func latestQoEAttempt(lastValid, attempt, now time.Time) time.Time {
@@ -593,6 +649,19 @@ func (monitor *QoEMonitor) probe(
 	// completion, so a slow probe is fresh without being immediately retried.
 	completedAt := monitor.probeTime(sweepAt, clockStartedAt)
 	monitor.markAttempt(key, completedAt)
+	if job.reserveCheck {
+		if ctx.Err() == nil && (response.CandidateID == "" || response.CandidateID == candidate.ID) {
+			valid := err == nil && response.FailureClass != agentapi.FailureInfrastructure &&
+				response.QoE != nil && !response.QoE.Infrastructure
+			udp := "unknown"
+			if valid && response.QoE.UDPReachable != nil {
+				udp = fmt.Sprint(*response.QoE.UDPReachable)
+			}
+			log.Printf("qualification reserve_check candidate=%s source=%s valid=%t tcp_ok=%t udp=%s",
+				candidate.ID, candidate.SourceID, valid, valid && response.QoE.Success, udp)
+		}
+		return nil
+	}
 	unconfirmed := response.QoE != nil && response.QoE.UnconfirmedHTTP && !response.QoE.Success && response.QoE.ComparisonPolicy != ""
 	if err != nil || response.FailureClass == agentapi.FailureInfrastructure && !unconfirmed {
 		monitor.forgetComparison(candidate.ID, policy)

@@ -129,9 +129,10 @@ restart controller не обходит grace, retention или reference fences.
 
 ## Adaptive tournament
 
-Inventory и working pool разделены. Source refresh сохраняет до 10 000
-уникальных кандидатов; превышение лимита отклоняет весь refresh и оставляет
-last-known-good. Лимит 200 применяется только к working pool.
+По умолчанию Hydrat импортирует все уникальные узлы из подписок размером до
+16 МиБ каждая. Ограничить общее число узлов можно в `inventory.max_candidates`
+(0 отключает ограничение). При превышении любого лимита сохраняется последняя
+успешная версия источника. В рабочем пуле по умолчанию до 200 узлов.
 
 Очередь VLESS сначала выполняет дешёвый fast preflight, затем full probe для
 прошедших кандидатов: 8 fast workers с deadline 6s и 4 full workers с deadline

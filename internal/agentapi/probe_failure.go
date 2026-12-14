@@ -147,13 +147,39 @@ func (client *Client) probeTime() time.Time {
 	return time.Now()
 }
 
+// Keep the normal backoff for ordinary traffic. A queued batch has only
+// 25 seconds to resume, so check at least every five seconds while waiting.
+func (client *Client) WaitForBackgroundProbes(ctx context.Context) bool {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if client.checkBackgroundProbes(ctx, 5*time.Second) {
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return false
+}
+
 func (client *Client) backgroundProbesReady(ctx context.Context) bool {
+	return client.checkBackgroundProbes(ctx, 0)
+}
+
+func (client *Client) checkBackgroundProbes(ctx context.Context, maxWait time.Duration) bool {
 	client.backgroundMu.Lock()
 	defer client.backgroundMu.Unlock()
 	if !client.backgroundPaused {
 		return true
 	}
-	if client.probeTime().Before(client.backgroundRetryAt) {
+	retryAt := client.backgroundRetryAt
+	if maxWait > 0 && maxWait < client.backgroundDelay {
+		retryAt = retryAt.Add(maxWait - client.backgroundDelay)
+	}
+	if client.probeTime().Before(retryAt) {
 		return false
 	}
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

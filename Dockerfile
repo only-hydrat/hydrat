@@ -1,4 +1,4 @@
-ARG TOR_PACKAGE_VERSION=0.4.9.17-1~d12.bookworm+1
+ARG TOR_PACKAGE_VERSION=0.4.9.18-1~d12.bookworm+1
 
 FROM --platform=$BUILDPLATFORM golang:1.26.5-bookworm AS build
 
@@ -117,7 +117,8 @@ COPY cmd ./cmd
 COPY internal ./internal
 ENV HYDRAT_XRAY_BINARY=/usr/local/bin/xray \
     HYDRAT_XRAY_STRESS_SKIP_EPOCH_RESET=$XRAY_STRESS_SKIP_EPOCH_RESET
-RUN go test -tags=xrayintegration -count=1 -v ./internal/proberuntime
+# Two 520-probe runs have separate six-minute deadlines.
+RUN go test -tags=xrayintegration -count=1 -v ./internal/proberuntime -timeout=15m
 
 FROM --platform=$BUILDPLATFORM golang:1.26.5-bookworm AS xray-feasibility-test
 
@@ -135,11 +136,11 @@ ENTRYPOINT ["go", "test", "-tags=xrayintegration", "-count=1", "-v", "./internal
 # Tor Project Bookworm packages, with hashes from its signed package indexes.
 FROM scratch AS tor-amd64
 ARG TOR_PACKAGE_VERSION
-ADD --chmod=0644 --checksum=sha256:0a8745352f01acc630b8ce0122f15e37c01fc8ec98fcd791be5fa37b675484d3 https://deb.torproject.org/torproject.org/pool/main/t/tor/tor_${TOR_PACKAGE_VERSION}_amd64.deb /tor.deb
+ADD --chmod=0644 --checksum=sha256:96020c773cdd51dee1ed88d3ff87bdc7df25affb097a7f4302cba203866dbad5 https://deb.torproject.org/torproject.org/pool/main/t/tor/tor_${TOR_PACKAGE_VERSION}_amd64.deb /tor.deb
 
 FROM scratch AS tor-arm64
 ARG TOR_PACKAGE_VERSION
-ADD --chmod=0644 --checksum=sha256:120aeb1578d88bf87bde41874b112e9471a4510587597700c2cbb9401cf378c2 https://deb.torproject.org/torproject.org/pool/main/t/tor/tor_${TOR_PACKAGE_VERSION}_arm64.deb /tor.deb
+ADD --chmod=0644 --checksum=sha256:1efa8898008ed0398329f83fb59b700a6b1dc3bed40feb4fa133c59dcdebd49d https://deb.torproject.org/torproject.org/pool/main/t/tor/tor_${TOR_PACKAGE_VERSION}_arm64.deb /tor.deb
 
 FROM tor-${TARGETARCH} AS tor-package
 

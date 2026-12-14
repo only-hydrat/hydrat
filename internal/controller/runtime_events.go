@@ -10,6 +10,15 @@ import (
 	"github.com/only-hydrat/hydrat/internal/store"
 )
 
+func shareReserveRetry(reason PlacementReason, err error) bool {
+	switch reason {
+	case PlacementPromotion, PlacementPeriodic, PlacementQoEDegraded, PlacementStartupNormalization:
+		var coverage *ActiveCriticalCoveragePlanError
+		return errors.As(err, &coverage) && coverage.Cause == coverageReserveNotReady && !coverage.SearchExhausted
+	}
+	return false
+}
+
 func retryActiveCriticalCoverage(err error) bool {
 	var coverageErr *ActiveCriticalCoveragePlanError
 	if !errors.As(err, &coverageErr) {

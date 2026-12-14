@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/only-hydrat/hydrat/internal/dataplane"
+	"github.com/only-hydrat/hydrat/internal/health"
 	"github.com/only-hydrat/hydrat/internal/refresh"
 	"github.com/only-hydrat/hydrat/internal/sources"
 	"github.com/only-hydrat/hydrat/internal/store"
@@ -84,6 +85,69 @@ func TestSuggestedSubscriptionsImportEightAndSkipDuplicates(t *testing.T) {
 	status, err := app.Status(ctx)
 	if err != nil || status.Sources != 8 || status.Candidates != 8 {
 		t.Fatalf("inventory = %+v, %v", status, err)
+	}
+}
+
+func TestSingleDeviceImportsAndRefreshesLargeSubscription(t *testing.T) {
+	ctx := t.Context()
+	const feed = "https://subscription.example/large"
+	const count = 10_001
+	var body strings.Builder
+	for i := range count {
+		fmt.Fprintf(&body, "vless://11111111-1111-1111-1111-111111111111@node%d.example.org:443?security=tls\n", i)
+	}
+	transport := catalogTransport{feed: body.String()}
+	app, err := OpenSingleDevice(ctx, t.TempDir(), &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	report, err := app.Import(ctx, feed)
+	if err != nil || report.Imported != 1 || report.RefreshFailed != 0 {
+		t.Fatalf("import = %+v, %v", report, err)
+	}
+	assertCount := func(want int) {
+		t.Helper()
+		status, err := app.Status(ctx)
+		if err != nil || len(status.Inventory) != 1 || status.Inventory[0].Failed || status.Inventory[0].Candidates != want {
+			t.Fatalf("inventory = %+v, %v, want %d candidates in one source", status.Inventory, err, want)
+		}
+	}
+	assertCount(count)
+
+	const extra = "vless://11111111-1111-1111-1111-111111111111@extra.example.org:443?security=tls\n"
+	transport[feed] += extra + extra
+	updated, err := app.RefreshSources(ctx)
+	if err != nil || updated.Updated != 1 || updated.Failed != 0 {
+		t.Fatalf("refresh = %+v, %v", updated, err)
+	}
+	assertCount(count + 1)
+}
+
+func TestSingleDeviceSubscriptionResponseLimit(t *testing.T) {
+	ctx := t.Context()
+	const feed = "https://subscription.example/size-limit"
+	const route = "vless://11111111-1111-1111-1111-111111111111@example.org:443?security=tls\n"
+	transport := catalogTransport{feed: route + "#" + strings.Repeat("a", 5<<20)}
+	app, err := OpenSingleDevice(ctx, t.TempDir(), &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	report, err := app.Import(ctx, feed)
+	if err != nil || report.Imported != 1 || report.RefreshFailed != 0 {
+		t.Fatalf("import = %+v, %v", report, err)
+	}
+	transport[feed] = route + "#" + strings.Repeat("a", 16<<20)
+	updated, err := app.RefreshSources(ctx)
+	if err != nil || updated.Failed != 1 || updated.Updated != 0 {
+		t.Fatalf("oversized refresh = %+v, %v", updated, err)
+	}
+	status, err := app.Status(ctx)
+	if err != nil || len(status.Inventory) != 1 || !status.Inventory[0].Failed || status.Inventory[0].Candidates != 1 {
+		t.Fatalf("inventory after oversized refresh = %+v, %v", status.Inventory, err)
 	}
 }
 
@@ -164,6 +228,23 @@ func TestResolverPresetsAreValidAndDoNotShareStorage(t *testing.T) {
 		resolvers[0] = ""
 		if DNSResolversForPreset(preset)[0] == "" {
 			t.Fatal("preset shares mutable storage")
+		}
+	}
+}
+
+func TestMobileVLESSScoreIsIndependentOfServerThreshold(t *testing.T) {
+	metrics := health.Metrics{
+		SuccessRatio: 1, Latency: 800 * time.Millisecond, UDP: true,
+		ChatGPTWeb: true, OpenAI401: true, TelegramWeb: true, TelegramMTProto: true, YouTubeWeb: true, InstagramWeb: true,
+	}
+	for _, tc := range []struct {
+		setting int
+		want    bool
+	}{{0, true}, {75, true}, {76, false}, {77, false}} {
+		settings := MobileSettings{MinVLESSScore: tc.setting}.Normalized()
+		got := health.EvaluateWithMinVLESSScore(metrics, health.ProtocolVLESS, float64(settings.MinVLESSScore))
+		if got.Score != 75 || got.TCPQualified != tc.want || got.UDPQualified != tc.want {
+			t.Fatalf("mobile threshold %d: %+v", settings.MinVLESSScore, got)
 		}
 	}
 }

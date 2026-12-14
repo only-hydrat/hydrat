@@ -49,7 +49,7 @@ func VLESSIdentity(link string) (Identity, error) {
 		transport = "ws"
 	}
 	switch transport {
-	case "tcp", "raw", "xhttp", "ws", "grpc":
+	case "tcp", "raw", "xhttp", "ws", "httpupgrade", "grpc":
 	default:
 		return Identity{}, errors.New("unsupported VLESS transport")
 	}
@@ -87,7 +87,7 @@ func VLESSIdentity(link string) (Identity, error) {
 	}
 
 	frontingHost := ""
-	if transport == "ws" || transport == "xhttp" {
+	if transport == "ws" || transport == "xhttp" || transport == "httpupgrade" {
 		frontingHost, err = unambiguousIdentityValue(query, "host", "")
 		if err != nil {
 			return Identity{}, err

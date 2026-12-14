@@ -45,7 +45,7 @@ Source deletion is also staged: the source becomes disabled and pending deletion
 
 ## Adaptive tournament
 
-Inventory and working pool are separate. Source refresh stores up to 10,000 unique candidates. Exceeding the limit rejects the entire refresh and retains the last-known-good inventory. The 200-candidate limit applies only to the working pool.
+By default, Hydrat imports all unique nodes from subscriptions of up to 16 MiB each. Set `inventory.max_candidates` to cap the total number of unique nodes (0 disables the cap). Exceeding either limit preserves the last successful snapshot of the source. The working pool defaults to 200 nodes.
 
 The VLESS queue runs a cheap fast preflight and then a full probe for candidates that pass: eight fast workers with a 6-second deadline and four full workers with a 20-second deadline. Priority is unseen, reset-expired, stale near the boundary, one-success, remaining candidates, then the current working pool. State is stored by fingerprint and survives repeated imports.
 

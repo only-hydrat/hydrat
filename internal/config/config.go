@@ -267,7 +267,7 @@ func Defaults() Config {
 			ControllerURL: "http://controller:8080", InternalTokenPath: "/run/hydrat/portal.token",
 		},
 		Inventory: InventoryConfig{
-			MaxCandidates: 10_000, WorkingPoolSize: 200,
+			WorkingPoolSize: 200,
 			RetirementGrace: 15 * time.Minute, RetiredRetention: time.Minute,
 		},
 		Probes: ProbesConfig{
@@ -411,10 +411,10 @@ func (c Config) Validate() error {
 		strings.TrimSpace(c.Portal.InternalTokenPath) == "" {
 		return errors.New("portal gateway bind, controller URL and internal token path are required")
 	}
-	if c.Inventory.MaxCandidates <= 0 {
-		return errors.New("inventory.max_candidates must be positive")
+	if c.Inventory.MaxCandidates < 0 {
+		return errors.New("inventory.max_candidates must be non-negative")
 	}
-	if c.Inventory.WorkingPoolSize <= 0 || c.Inventory.WorkingPoolSize > c.Inventory.MaxCandidates {
+	if c.Inventory.WorkingPoolSize <= 0 || (c.Inventory.MaxCandidates > 0 && c.Inventory.WorkingPoolSize > c.Inventory.MaxCandidates) {
 		return errors.New("inventory.working_pool_size must be positive and not exceed max_candidates")
 	}
 	if c.Inventory.RetirementGrace < time.Second {
@@ -544,8 +544,8 @@ func (c Config) Validate() error {
 		ReadinessTimeout: 60 * time.Second,
 		CleanupTimeout:   3 * time.Second,
 	}
-	if c.ProbeRuntime.MaxProbes != requiredProbeRuntime.MaxProbes {
-		return fmt.Errorf("probe_runtime.max_probes must be %d", requiredProbeRuntime.MaxProbes)
+	if c.ProbeRuntime.MaxProbes != requiredProbeRuntime.MaxProbes && c.ProbeRuntime.MaxProbes != 500 {
+		return fmt.Errorf("probe_runtime.max_probes must be %d or 500", requiredProbeRuntime.MaxProbes)
 	}
 	if c.ProbeRuntime.MaxRSSMiB != requiredProbeRuntime.MaxRSSMiB {
 		return fmt.Errorf("probe_runtime.max_rss_mib must be %d", requiredProbeRuntime.MaxRSSMiB)

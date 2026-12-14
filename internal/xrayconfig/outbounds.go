@@ -2,6 +2,7 @@ package xrayconfig
 
 import (
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -27,14 +28,15 @@ func VLESSOutbound(link, tag string) (map[string]any, error) {
 	if transport == "websocket" {
 		transport = "ws"
 	}
-	if transport != "tcp" && transport != "raw" && transport != "xhttp" && transport != "ws" && transport != "grpc" {
-		return nil, fmt.Errorf("unsupported VLESS transport %q", transport)
-	}
 	security := first(query, "security", "")
 	if security != "" && security != "none" && security != "reality" && security != "tls" {
 		return nil, fmt.Errorf("unsupported VLESS security %q", security)
 	}
-	user := map[string]any{"id": parsed.User.Username(), "encryption": first(query, "encryption", "none")}
+	encryption := first(query, "encryption", "none")
+	if err := validateMLKEMKeys(encryption); err != nil {
+		return nil, err
+	}
+	user := map[string]any{"id": parsed.User.Username(), "encryption": encryption}
 	if flow := first(query, "flow", ""); flow != "" {
 		user["flow"] = flow
 	}
@@ -55,6 +57,10 @@ func VLESSOutbound(link, tag string) (map[string]any, error) {
 			settings["extra"] = extra
 		}
 		stream["xhttpSettings"] = settings
+	case "httpupgrade":
+		settings := map[string]any{"path": first(query, "path", "/")}
+		optional(settings, "host", first(query, "host", ""))
+		stream["httpupgradeSettings"] = settings
 	case "ws":
 		settings := map[string]any{"path": first(query, "path", "/")}
 		if host := first(query, "host", ""); host != "" {
@@ -63,6 +69,8 @@ func VLESSOutbound(link, tag string) (map[string]any, error) {
 		stream["wsSettings"] = settings
 	case "grpc":
 		stream["grpcSettings"] = map[string]any{"serviceName": first(query, "serviceName", first(query, "path", ""))}
+	default:
+		return nil, fmt.Errorf("unsupported VLESS transport %q", transport)
 	}
 	serverName := first(query, "sni", parsed.Hostname())
 	switch security {
@@ -78,7 +86,11 @@ func VLESSOutbound(link, tag string) (map[string]any, error) {
 			"serverName": serverName, "fingerprint": first(query, "fp", "chrome"), "password": publicKey,
 		}
 		optional(settings, "shortId", first(query, "sid", ""))
-		optional(settings, "spiderX", first(query, "spx", ""))
+		path, err := realitySpiderX(first(query, "spx", ""))
+		if err != nil {
+			return nil, err
+		}
+		optional(settings, "spiderX", path)
 		optional(settings, "mldsa65Verify", first(query, "pqv", ""))
 		stream["security"] = "reality"
 		stream["realitySettings"] = settings
@@ -95,6 +107,69 @@ func VLESSOutbound(link, tag string) (map[string]any, error) {
 		}}},
 		"streamSettings": stream,
 	}, nil
+}
+
+// Some feed aggregators escape spx again on each import. Stop at the first
+// absolute path so escapes and plus signs within the path keep their meaning.
+func realitySpiderX(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if tail, encoded := strings.CutPrefix(path, "%"); encoded {
+		// Each extra encoding turns the leading %2F into %252F, etc.
+		// Peel that many wrappers from each escape in one linear pass.
+		wrappers := 0
+		for strings.HasPrefix(tail, "25") {
+			wrappers++
+			tail = tail[2:]
+		}
+		if wrappers > 0 {
+			var normalized strings.Builder
+			for {
+				literal, rest, found := strings.Cut(path, "%")
+				normalized.WriteString(literal)
+				if !found {
+					break
+				}
+				normalized.WriteByte('%')
+				for i := 0; i < wrappers && strings.HasPrefix(rest, "25"); i++ {
+					rest = rest[2:]
+				}
+				path = rest
+			}
+			path = normalized.String()
+		}
+		decoded, err := url.PathUnescape(path)
+		if err != nil {
+			return "", errors.New("invalid REALITY spiderX encoding")
+		}
+		path = decoded
+	}
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "\x00\r\n") {
+		return "", errors.New("invalid REALITY spiderX path")
+	}
+	return path, nil
+}
+
+// Xray accepts both X25519 and ML-KEM public keys in a relay chain.
+// Check full-sized ML-KEM keys before configuring a shared probe slot.
+func validateMLKEMKeys(encryption string) error {
+	if !strings.HasPrefix(encryption, "mlkem768x25519plus.") {
+		return nil
+	}
+	for part := range strings.SplitSeq(encryption, ".") {
+		if len(part) != base64.RawURLEncoding.EncodedLen(mlkem.EncapsulationKeySize768) {
+			continue
+		}
+		key, err := base64.RawURLEncoding.DecodeString(part)
+		if err == nil {
+			_, err = mlkem.NewEncapsulationKey768(key)
+		}
+		if err != nil {
+			return errors.New("invalid VLESS ML-KEM public key")
+		}
+	}
+	return nil
 }
 
 func xhttpExtra(value string) (mode, padding string, raw json.RawMessage) {

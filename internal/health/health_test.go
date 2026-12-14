@@ -5,6 +5,18 @@ import (
 	"time"
 )
 
+func TestServerVLESSScoreBoundary(t *testing.T) {
+	metrics := Metrics{SuccessRatio: 1, Latency: 640 * time.Millisecond, UDP: true,
+		ChatGPTWeb: true, OpenAI401: true, TelegramWeb: true, TelegramMTProto: true, YouTubeWeb: true, InstagramWeb: true}
+	if got := Evaluate(metrics, ProtocolVLESS); got.Score != 77 || !got.TCPQualified || !got.UDPQualified {
+		t.Fatalf("server should accept 77 with all gates passed: %+v", got)
+	}
+	metrics.Latency += time.Millisecond
+	if got := Evaluate(metrics, ProtocolVLESS); got.TCPQualified || got.UDPQualified || QualificationFailureCode(metrics, got) != "score_too_low" {
+		t.Fatalf("accepted below 77: %+v", got)
+	}
+}
+
 func TestScoreUsesApprovedWeightsAndQualificationGates(t *testing.T) {
 	result := Evaluate(Metrics{
 		SuccessRatio: 1, PacketDropRatio: 0, Latency: 100 * time.Millisecond,
@@ -95,7 +107,7 @@ func TestTorAccessGatesQualifySlowRouteWhileScoreStillRanksIt(t *testing.T) {
 	}
 
 	tor := Evaluate(metrics, ProtocolTor)
-	if tor.Score >= 80 {
+	if tor.Score >= DefaultMinVLESSScore {
 		t.Fatalf("test route unexpectedly met performance threshold: %+v", tor)
 	}
 	if !tor.TCPQualified || tor.UDPQualified {

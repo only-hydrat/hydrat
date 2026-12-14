@@ -45,7 +45,7 @@ Full probe 启动时还会保存 `failure_generation`。Full 或 active 的 hard
 
 ## 自适应锦标赛
 
-清单与 working pool 相互独立。来源刷新最多保存 10,000 个唯一候选；超过限制会拒绝整个刷新并保留 last-known-good。200 个候选的限制只适用于 working pool。
+默认情况下，Hydrat 会导入每个不超过 16 MiB 的订阅中的所有节点并去重。可通过 `inventory.max_candidates` 限制去重后的节点总数（0 表示不限制）。如果超出任一限制，Hydrat 会保留该来源上次成功更新的数据。工作池默认最多容纳 200 个节点。
 
 VLESS 队列先执行低成本 fast preflight，再对通过者执行 full probe：8 个 fast worker，deadline 6 秒；4 个 full worker，deadline 20 秒。优先级依次为 unseen、reset-expired、接近边界的 stale、one-success、其他候选、当前 working pool。状态按指纹保存，重复导入后仍然有效。
 

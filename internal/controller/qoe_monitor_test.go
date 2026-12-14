@@ -106,6 +106,50 @@ func TestQoEMonitorAssignedAndDegradedCadence(t *testing.T) {
 	}
 }
 
+func TestQoEMonitorChecksBorderlineReserveOnlyWithSpareCapacity(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	database, candidates := qoeMonitorStore(t, []qoeCandidateSpec{
+		{name: "primary", domain: "a", tcp: true, udp: true, score: 90},
+		{name: "correlated", domain: "a", score: 76.9},
+		{name: "borderline", domain: "b", score: 76},
+		{name: "degraded", domain: "c", tcp: true, udp: true, score: 90},
+	})
+	primary, borderline := candidates["primary"], candidates["borderline"]
+	for _, name := range []string{"correlated", "borderline"} {
+		candidate := candidates[name]
+		if _, err := database.RecordCandidateProbe(ctx, store.ProbeTransition{
+			Fingerprint: candidate.Fingerprint, CandidateID: candidate.ID, SourceID: candidate.SourceID,
+			Full: true, ErrorCode: "score_too_low", Score: 76, At: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		health := candidateHealthByID(t, database, candidate.ID)
+		health.UpdatedAt = now
+		if err := database.SaveCandidateHealth(ctx, health); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assignQoECandidate(t, database, primary.ID, now, true)
+	seedDegradedQoE(t, database, candidates["degraded"], now)
+	observation := healthyQoE(now)
+	reachable := true
+	observation.UDPReachable = &reachable
+	agent := &recordingQoEAgent{now: now, response: agentapi.ProbeResponse{Success: true, QoE: &observation}, customResponse: true}
+	monitor := &QoEMonitor{Store: database, Agent: agent, Workers: 1}
+	for _, at := range []time.Time{now, now.Add(time.Second), now.Add(2 * time.Second)} {
+		if err := monitor.Run(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := agent.callIDs(); !reflect.DeepEqual(got, []string{primary.ID, borderline.ID}) {
+		t.Fatalf("unexpected probes %v", got)
+	}
+	if candidateHealthByID(t, database, borderline.ID).UDPQualified || mustQoESampleCount(t, database, borderline.ID, 10) != 0 {
+		t.Fatal("diagnostic probe modified live qualification or QoE")
+	}
+}
+
 func TestQoEMonitorChangesOnlyUDPHealthWithFailureAndRecoveryHysteresis(t *testing.T) {
 	database, candidates := qoeMonitorStore(t, []qoeCandidateSpec{{name: "route", tcp: true, udp: true, score: 91}})
 	candidate := candidates["route"]

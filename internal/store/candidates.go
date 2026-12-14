@@ -14,6 +14,64 @@ import (
 	"github.com/only-hydrat/hydrat/internal/sources"
 )
 
+// Compare in the publication transaction. A fingerprint alone does not cover
+// display metadata, ordering or every transport option. Keep no plaintext cache.
+func (store *Store) matchAndReorderCandidates(ctx context.Context, tx *sql.Tx, sourceID string, inputs []CandidateInput, positions map[string]int) ([]bool, int, bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+ SELECT id, source_position, kind, label, fingerprint, route_key, failure_domain, encrypted_payload, enabled
+ FROM candidates WHERE source_id=? AND lifecycle='active'`, sourceID)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rows.Close()
+	unchanged := make([]bool, len(inputs))
+	moved := make(map[string]int)
+	count := 0
+	for rows.Next() {
+		var id, label, fp, route, domain string
+		var kind sources.Kind
+		var pos int
+		var data []byte
+		var enabled bool
+		if err := rows.Scan(&id, &pos, &kind, &label, &fp, &route, &domain, &data, &enabled); err != nil {
+			return nil, 0, false, err
+		}
+		count++
+		newPos, exists := positions[id]
+		if !enabled || !exists {
+			continue
+		}
+		in := inputs[newPos]
+		if in.Kind != kind || in.Label != label || in.Fingerprint != fp {
+			continue
+		}
+		if kind == sources.KindVLESS && (in.RouteKey != route || in.FailureDomain != domain) {
+			continue
+		}
+		plain, err := store.box.Open(id, data)
+		unchanged[newPos] = err == nil && string(plain) == in.Payload
+		if unchanged[newPos] && pos != newPos {
+			moved[id] = newPos
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if len(moved) > 0 {
+		// Inserting one new node at the head can shift the entire subscription.
+		// Move existing rows in one statement without touching their encrypted data.
+		data, err := json.Marshal(moved)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE candidates SET source_position=changes.value,updated_at=?
+ FROM json_each(?) AS changes WHERE candidates.id=changes.key AND candidates.source_id=?`, time.Now().Unix(), string(data), sourceID); err != nil {
+			return nil, 0, false, err
+		}
+	}
+	return unchanged, count, len(moved) > 0, nil
+}
+
 func (store *Store) ReplaceCandidates(
 	ctx context.Context,
 	sourceID string,
@@ -41,20 +99,32 @@ func (store *Store) ReplaceCandidates(
 	if pendingDelete {
 		return errors.New("source is pending deletion")
 	}
-	now := time.Now().Unix()
 	candidateIDs := make([]string, 0, len(inputs))
-	seenCandidateIDs := make(map[string]struct{}, len(inputs))
+	positions := make(map[string]int, len(inputs))
 	for sourcePosition, input := range inputs {
 		if input.Fingerprint == "" || input.Payload == "" {
 			return errors.New("candidate fingerprint and payload are required")
 		}
 		digest := sha256.Sum256([]byte(sourceID + ":" + input.Fingerprint))
 		id := "cand_" + hex.EncodeToString(digest[:8])
-		if _, duplicate := seenCandidateIDs[id]; duplicate {
+		if _, duplicate := positions[id]; duplicate {
 			return errors.New("duplicate candidate fingerprint")
 		}
-		seenCandidateIDs[id] = struct{}{}
+		positions[id] = sourcePosition
 		candidateIDs = append(candidateIDs, id)
+	}
+	unchanged, activeCount, reordered, err := store.matchAndReorderCandidates(ctx, tx, sourceID, inputs, positions)
+	if err != nil {
+		return err
+	}
+	changed := activeCount != len(inputs) || reordered
+	now := time.Now().Unix()
+	for sourcePosition, input := range inputs {
+		id := candidateIDs[sourcePosition]
+		if unchanged[sourcePosition] {
+			continue
+		}
+		changed = true
 		encrypted, err := store.box.Seal(id, []byte(input.Payload))
 		if err != nil {
 			return fmt.Errorf("encrypt candidate: %w", err)
@@ -86,12 +156,13 @@ func (store *Store) ReplaceCandidates(
 			return fmt.Errorf("insert candidate: %w", err)
 		}
 	}
-	// Large subscription feeds can exceed SQLite's bind parameter limit.
-	encodedIDs, err := json.Marshal(candidateIDs)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+	if changed {
+		// Large subscription feeds can exceed SQLite's bind parameter limit.
+		encodedIDs, err := json.Marshal(candidateIDs)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 		UPDATE candidates
 		SET lifecycle='draining',
 		    drain_after=COALESCE(drain_after, ?),
@@ -100,14 +171,15 @@ func (store *Store) ReplaceCandidates(
 		WHERE source_id=? AND id NOT IN (SELECT value FROM json_each(?))
 		  AND lifecycle='active'
 	`, now+int64(grace/time.Second), now, sourceID, string(encodedIDs)); err != nil {
-		return err
+			return err
+		}
+		if err := incrementInventoryEpochTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
         UPDATE sources SET candidate_count = ?, last_refresh_at = ?, last_refresh_error = '', updated_at = ? WHERE id = ?
     `, len(inputs), now, now, sourceID); err != nil {
-		return err
-	}
-	if err := incrementInventoryEpochTx(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -139,6 +211,30 @@ func (store *Store) RecordRefreshFailure(ctx context.Context, sourceID, message 
 		return err
 	}
 	return requireAffected(result, "source")
+}
+
+// OtherCandidateFingerprints excludes the refreshing source before deduplication.
+// A duplicate still present in another feed must continue to consume one slot.
+func (store *Store) OtherCandidateFingerprints(ctx context.Context, sourceID string) (map[string]string, error) {
+	rows, err := store.db.QueryContext(ctx, `
+ SELECT c.fingerprint,c.source_id FROM candidates c JOIN sources s ON s.id=c.source_id
+ WHERE c.enabled=1 AND s.enabled=1 AND c.lifecycle='active' AND c.source_id<>?
+ ORDER BY s.created_at,s.id`, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	owners := make(map[string]string)
+	for rows.Next() {
+		var fp, id string
+		if err := rows.Scan(&fp, &id); err != nil {
+			return nil, err
+		}
+		if _, exists := owners[fp]; !exists {
+			owners[fp] = id
+		}
+	}
+	return owners, rows.Err()
 }
 
 func (store *Store) ListCandidates(ctx context.Context, sourceID string) ([]Candidate, error) {

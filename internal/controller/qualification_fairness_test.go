@@ -34,6 +34,35 @@ func TestFairProbeAdmissionReservesDiscoveryQuarter(t *testing.T) {
 	}
 }
 
+func TestFairProbeAdmissionLendsUnusedMaintenanceSlots(t *testing.T) {
+	jobs := make([]qualificationJob, 80)
+	for i := range jobs {
+		jobs[i].priority = tournament.PriorityUnseen
+	}
+	jobs[0].priority = tournament.PriorityAssigned
+	selected := fairProbeJobs(jobs, 32)
+	if len(selected) != 65 || selected[0].priority != tournament.PriorityAssigned {
+		t.Fatalf("selected %d jobs, want 1 maintenance + 64 discovery", len(selected))
+	}
+}
+
+func TestFairProbeAdmissionGivesFirstFullChecksARegularSlot(t *testing.T) {
+	jobs := make([]qualificationJob, 0, 40)
+	for range 12 {
+		jobs = append(jobs, qualificationJob{priority: tournament.PriorityWorkingPool})
+	}
+	for range 18 {
+		jobs = append(jobs, qualificationJob{priority: tournament.PriorityBoundaryStale})
+	}
+	for range 10 {
+		jobs = append(jobs, qualificationJob{priority: tournament.PriorityOther, firstFull: true})
+	}
+	selected := fairProbeJobs(jobs, 4)
+	if len(selected) != 16 || !selected[3].firstFull || selected[7].firstFull || !selected[11].firstFull || selected[15].firstFull {
+		t.Fatalf("expected 12 maintenance slots and alternating first/repeat full discovery, got %+v", selected)
+	}
+}
+
 func TestQualificationDoesNotRecheckFreshHealthyPoolOnEveryWake(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	db, candidates := qualificationStore(t, []store.CandidateInput{{Kind: sources.KindVLESS, Label: "working", Fingerprint: "working", Payload: "vless://working@example.net:443"}})

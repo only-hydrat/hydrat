@@ -908,7 +908,7 @@ func runController(ctx context.Context, cfg config.Config) error {
 	refresher := refresh.New(
 		database,
 		&http.Client{Timeout: 20 * time.Second},
-		4*1024*1024,
+		refresh.DefaultMaxBody,
 		cfg.Inventory.MaxCandidates,
 	).WithRetirementGrace(cfg.Inventory.RetirementGrace).WithHWID(cfg.Inventory.HWID)
 	promotionTrigger := make(chan struct{}, 1)
@@ -970,6 +970,8 @@ func runController(ctx context.Context, cfg config.Config) error {
 		_ = server.Shutdown(shutdown)
 	}()
 	refreshAll := func(ctx context.Context) error {
+		started := time.Now()
+		refreshed, failed := 0, 0
 		listed, err := database.ListSources(ctx)
 		if err != nil {
 			return err
@@ -980,12 +982,16 @@ func runController(ctx context.Context, cfg config.Config) error {
 				continue
 			}
 			if err := refresher.Source(ctx, source.ID); err != nil {
+				failed++
 				log.Printf("refresh source %s: %v", source.ID, err)
 				if firstError == nil {
 					firstError = err
 				}
+			} else {
+				refreshed++
 			}
 		}
+		log.Printf("inventory refresh succeeded=%d failed=%d elapsed_ms=%d", refreshed, failed, time.Since(started).Milliseconds())
 		return firstError
 	}
 	diagnosticRetention := controller.DiagnosticRetention{

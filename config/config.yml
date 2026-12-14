@@ -34,7 +34,8 @@ xray:
   active_config: /etc/hydrat/xray-active.json
 
 inventory:
-  max_candidates: 10000
+  # 0 keeps all unique candidates. Set a positive limit to reject oversized refreshes.
+  max_candidates: 0
   working_pool_size: 200
   retirement_grace: 15m
   retired_retention: 1m
@@ -61,6 +62,7 @@ probes:
     instagram: "https://www.instagram.com/"
 
 probe_runtime:
+  # Background Xray only. Use 500 for fewer restarts with the same RSS and FD limits.
   max_probes: 250
   max_rss_mib: 256
   max_fds: 2048

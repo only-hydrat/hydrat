@@ -23,7 +23,7 @@ class DashboardTest {
         val previous = UiLanguage.choice(context)
         try {
             UiLanguage.select(context, "en")
-            assertEquals("Installed version: 0.1.3", tr("Установлена версия {0}", "0.1.3"))
+            assertEquals("Installed version: ${BuildConfig.VERSION_NAME}", tr("Установлена версия {0}", BuildConfig.VERSION_NAME))
         } finally {
             UiLanguage.select(context, previous)
         }

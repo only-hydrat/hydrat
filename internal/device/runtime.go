@@ -130,7 +130,8 @@ func (app *App) newSession(backend TunnelBackend, mobile *mobileSession, dnsReso
 		CapacityChanges: capacityChanges, SynchronousTargets: mobile != nil,
 	}
 	quality := &controller.QoEMonitor{
-		Store: app.database, Agent: backend, Profiles: profiles,
+		SkipReserveDiagnostics: true,
+		Store:                  app.database, Agent: backend, Profiles: profiles,
 		SyncActivity: engine.SyncActivity, Workers: 1, Trigger: qualityChanges,
 	}
 	qualification := controller.QualificationService{

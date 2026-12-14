@@ -3,6 +3,9 @@ package org.hydrat.app
 import android.content.Context
 import org.json.JSONObject
 
+internal const val DEFAULT_VLESS_SCORE = 75
+internal val vlessScoreChoices = (50..100).toList()
+
 internal class ConnectionPreferences(context: Context) {
     private val store = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
 
@@ -23,7 +26,8 @@ internal class ConnectionPreferences(context: Context) {
         set(value) { store.edit().putInt("backgroundWorkers", value).apply() }
 
     var minVlessScore: Int
-        get() = store.getInt("minVlessScore", 75).coerceIn(50, 100)
+        get() = store.getInt("minVlessScore", DEFAULT_VLESS_SCORE)
+            .coerceIn(vlessScoreChoices.first(), vlessScoreChoices.last())
         set(value) { store.edit().putInt("minVlessScore", value).apply() }
 
     var backgroundInterval: Int

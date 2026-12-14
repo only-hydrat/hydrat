@@ -25,16 +25,17 @@ import (
 )
 
 type Refresher struct {
-	store               *store.Store
-	client              *http.Client
-	maxBody             int64
-	inventoryLimit      int
-	fullPublicInventory bool
-	retirementGrace     time.Duration
-	hwid                string
-	userAgent           string
-	inventoryMu         sync.Mutex
+	store           *store.Store
+	client          *http.Client
+	maxBody         int64
+	inventoryLimit  int
+	retirementGrace time.Duration
+	hwid            string
+	userAgent       string
+	inventoryMu     sync.Mutex
 }
+
+const DefaultMaxBody = 16 << 20
 
 const defaultUserAgent = "linuxmint_22.3"
 
@@ -60,25 +61,16 @@ func New(database *store.Store, client *http.Client, maxBody int64, inventoryLim
 		client = http.DefaultClient
 	}
 	if maxBody <= 0 {
-		maxBody = 4 * 1024 * 1024
+		maxBody = DefaultMaxBody
 	}
-	maxCandidates := 200
+	maxCandidates := 0
 	if len(inventoryLimit) > 0 && inventoryLimit[0] > 0 {
 		maxCandidates = inventoryLimit[0]
-	} else {
-		maxCandidates = 10_000
 	}
 	return &Refresher{
 		store: database, client: client, maxBody: maxBody,
 		inventoryLimit: maxCandidates, retirementGrace: 15 * time.Minute,
 	}
-}
-
-// WithFullPublicInventory allows the bundled public feeds to use a separate
-// inventory from manually added sources. The response size limit still applies.
-func (refresher *Refresher) WithFullPublicInventory() *Refresher {
-	refresher.fullPublicInventory = true
-	return refresher
 }
 
 func (refresher *Refresher) WithRetirementGrace(grace time.Duration) *Refresher {
@@ -99,7 +91,7 @@ func (refresher *Refresher) Source(ctx context.Context, sourceID string) error {
 		var candidates []store.CandidateInput
 		candidates, err = parseSourceCandidates(kind, input)
 		if err == nil {
-			err = refresher.saveCandidates(ctx, sourceID, kind, candidates)
+			err = refresher.saveCandidates(ctx, sourceID, candidates)
 		}
 	}
 	if err != nil {
@@ -176,8 +168,6 @@ func safeRefreshError(err error) error {
 		return errors.New("subscription device/application not supported (x-hwid-not-supported)")
 	case strings.Contains(message, "x-hwid-max-devices-reached"):
 		return errors.New("subscription device limit reached (x-hwid-max-devices-reached)")
-	case errors.Is(err, errPublicInventoryLimit):
-		return err
 	case strings.Contains(message, "duplicate candidate fingerprint"):
 		return errors.New("source refresh failed: duplicate candidate fingerprint")
 	case strings.Contains(message, "inventory limit"):
@@ -206,41 +196,19 @@ func safeRefreshError(err error) error {
 	}
 }
 
-func (refresher *Refresher) saveCandidates(ctx context.Context, sourceID string, kind sources.Kind, incoming []store.CandidateInput) error {
+func (refresher *Refresher) saveCandidates(ctx context.Context, sourceID string, incoming []store.CandidateInput) error {
 	refresher.inventoryMu.Lock()
 	defer refresher.inventoryMu.Unlock()
-	if refresher.fullPublicInventory && isPublicSource(kind) {
+	if refresher.inventoryLimit == 0 {
 		return refresher.store.ReplaceCandidates(ctx, sourceID, incoming, refresher.retirementGrace)
 	}
 
-	existing, err := refresher.store.ListCandidates(ctx, "")
+	fingerprints, err := refresher.store.OtherCandidateFingerprints(ctx, sourceID)
 	if err != nil {
 		return err
 	}
-	publicSources := make(map[string]bool)
-	if refresher.fullPublicInventory {
-		listed, err := refresher.store.ListSources(ctx)
-		if err != nil {
-			return err
-		}
-		for _, source := range listed {
-			publicSources[source.ID] = isPublicSource(source.Kind)
-		}
-	}
-	fingerprints := make(map[string]bool, len(existing)+len(incoming))
-	for _, candidate := range existing {
-		if candidate.SourceID != sourceID && !publicSources[candidate.SourceID] {
-			fingerprints[candidate.Fingerprint] = true
-		}
-	}
-	if isPublicSource(kind) {
-		incoming, err = refresher.limitPublicCandidates(ctx, sourceID, incoming, existing, fingerprints)
-		if err != nil {
-			return err
-		}
-	}
 	for _, candidate := range incoming {
-		fingerprints[candidate.Fingerprint] = true
+		fingerprints[candidate.Fingerprint] = sourceID
 	}
 	if len(fingerprints) > refresher.inventoryLimit {
 		return fmt.Errorf("inventory limit exceeded: %d candidates (limit %d)", len(fingerprints), refresher.inventoryLimit)
@@ -409,7 +377,7 @@ func decodeClashVLESSProxy(proxy map[string]any) string {
 		query.Set("flow", flow)
 	}
 
-	if transport == "ws" || transport == "grpc" || transport == "xhttp" {
+	if transport == "ws" || transport == "grpc" || transport == "xhttp" || transport == "httpupgrade" {
 		if host := firstString(asString(proxy["host"]), asNestedString(proxy, "ws-opts", "host"), asNestedString(proxy, "xhttp-opts", "host")); host != "" {
 			query.Set("host", host)
 		}
@@ -445,6 +413,8 @@ func mapClashTransport(value string) string {
 		return "raw"
 	case "ws":
 		return "ws"
+	case "httpupgrade":
+		return "httpupgrade"
 	case "grpc":
 		return "grpc"
 	case "xhttp":

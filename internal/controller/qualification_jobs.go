@@ -2,8 +2,8 @@ package controller
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -20,6 +20,7 @@ type qualificationJob struct {
 	reservation             store.ObservationReservation
 	priority                tournament.Priority
 	nextProbeAt             time.Time
+	firstFull               bool
 	oneSuccess              bool
 	savedReserve            bool
 	recoveringActiveFailure bool
@@ -40,7 +41,17 @@ func (service QualificationService) discoveryJobs(
 	now time.Time,
 	stage tournament.ProbeStage,
 ) ([]qualificationJob, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
 	states, err := service.Store.ListCandidateProbeStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return service.discoveryJobsWithStates(ctx, candidates, now, stage, states)
+}
+func (service QualificationService) discoveryJobsWithStates(ctx context.Context, candidates []store.Candidate, now time.Time, stage tournament.ProbeStage, states []store.CandidateProbeState) ([]qualificationJob, error) {
+	egress, err := service.Store.ProbeEgressIndex(ctx, service.DisallowRUEgress)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +68,7 @@ func (service QualificationService) discoveryJobs(
 	for _, state := range states {
 		stateByFingerprint[state.Fingerprint] = state
 	}
-	failureDomainStates, err := service.Store.ListFailureDomainStates(ctx)
+	failureDomainStates, err := service.Store.OpenFailureDomainStates(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +134,9 @@ func (service QualificationService) discoveryJobs(
 		if _, open := openDomains[candidate.FailureDomain]; candidate.FailureDomain != "" && open {
 			continue
 		}
+		if !egress.Allows(candidate.ID) {
+			continue
+		}
 		if scoreRetries[candidate.ID] {
 			scoreRetryJobs = append(scoreRetryJobs, qualificationJob{
 				candidate: candidate, priority: tournament.PriorityOneSuccess,
@@ -149,11 +163,7 @@ func (service QualificationService) discoveryJobs(
 			continue
 		}
 		candidate := candidateByFingerprint[queuedJob.Fingerprint]
-		payload, err := service.discoveryPayload(ctx, candidate)
-		if err != nil {
-			return nil, err
-		}
-		if service.DisallowRUEgress && sources.IsRussianEgress(candidate.Label, payload) {
+		if !egress.Allows(candidate.ID) {
 			continue
 		}
 		nextProbeAt := time.Time{}
@@ -169,8 +179,9 @@ func (service QualificationService) discoveryJobs(
 			nextProbeAt = state.LastFullProbeAt.Add(interval)
 		}
 		jobs = append(jobs, qualificationJob{
-			candidate: candidate, payload: payload, priority: queuedJob.Priority,
+			candidate: candidate, priority: queuedJob.Priority,
 			nextProbeAt:             nextProbeAt,
+			firstFull:               stage == tournament.ProbeFull && state.LastFullProbeAt.IsZero(),
 			oneSuccess:              state.FullSuccessStreak == 1,
 			savedReserve:            service.hasSavedMobileReserve(state),
 			recoveringActiveFailure: stateByFingerprint[candidate.Fingerprint].LastErrorCode == "active_hard_failure",
@@ -179,25 +190,13 @@ func (service QualificationService) discoveryJobs(
 	if stage == tournament.ProbeFull {
 		jobs = interleaveProbeJobsByFailureDomain(jobs)
 		for _, candidate := range canaries {
-			payload, err := service.discoveryPayload(ctx, candidate)
-			if err != nil {
-				return nil, err
-			}
-			if service.DisallowRUEgress && sources.IsRussianEgress(candidate.Label, payload) {
+			if !egress.Allows(candidate.ID) {
 				continue
 			}
-			jobs = append(jobs, qualificationJob{candidate: candidate, payload: payload})
+			jobs = append(jobs, qualificationJob{candidate: candidate})
 		}
 	}
 	return append(interleaveProbeSources(scoreRetryJobs), interleaveProbeSources(jobs)...), nil
-}
-
-func (service QualificationService) discoveryPayload(ctx context.Context, candidate store.Candidate) (string, error) {
-	if service.MobileReserves > 0 {
-		// Open only the payloads that are actually selected for a probe.
-		return "", nil
-	}
-	return service.Store.CandidatePayload(ctx, candidate.ID)
 }
 
 func interleaveProbeSources(jobs []qualificationJob) []qualificationJob {
@@ -292,32 +291,91 @@ func interleaveProbePriorityGroup(jobs []qualificationJob) []qualificationJob {
 }
 
 // Three maintenance launches followed by one discovery launch keep a large
-// established pool from monopolizing the bounded probe workers. Empty lanes
-// lend their capacity; discovery retains its existing per-cycle ceiling.
+// established pool from monopolizing the bounded probe workers. Allow bounded
+// discovery to borrow unused maintenance slots without growing the total budget.
 func fairProbeJobs(jobs []qualificationJob, explorationLimit int) []qualificationJob {
+	return boundedProbeJobs(jobs, explorationLimit, 2*explorationLimit)
+}
+func boundedProbeJobs(jobs []qualificationJob, explorationLimit, discoveryCeiling int) []qualificationJob {
 	maintenance := make([]qualificationJob, 0)
-	discovery := make([]qualificationJob, 0)
+	var firstFull, discovery []qualificationJob
 	for _, job := range jobs {
 		if job.priority == tournament.PriorityAssigned || job.priority == tournament.PriorityWorkingPool || job.priority == tournament.PriorityOneSuccess {
 			if len(maintenance) < 3*explorationLimit {
 				maintenance = append(maintenance, job)
 			}
-		} else if len(discovery) < explorationLimit {
+		} else if job.firstFull {
+			if len(firstFull) < 2*explorationLimit {
+				firstFull = append(firstFull, job)
+			}
+		} else if len(discovery) < 2*explorationLimit {
 			discovery = append(discovery, job)
 		}
 	}
-	result := make([]qualificationJob, 0, len(maintenance)+len(discovery))
-	for len(maintenance) > 0 || len(discovery) > 0 {
+	discoveryLimit := explorationLimit + min(explorationLimit, 3*explorationLimit-len(maintenance))
+	discoveryCount := min(len(discovery)+len(firstFull), discoveryLimit, discoveryCeiling)
+	result := make([]qualificationJob, 0, len(maintenance)+discoveryCount)
+	// Previously tested discovery candidates share their slots with candidates
+	// that just passed preflight. Either group can use the other's unused slots.
+	for slot := 0; len(maintenance) > 0 || slot < discoveryCount; slot++ {
 		n := min(3, len(maintenance))
 		result = append(result, maintenance[:n]...)
 		maintenance = maintenance[n:]
-		if len(discovery) > 0 {
+		if slot >= discoveryCount {
+			continue
+		}
+		if len(firstFull) > 0 && (slot%2 == 0 || len(discovery) == 0) {
+			result = append(result, firstFull[0])
+			firstFull = firstFull[1:]
+		} else {
 			result = append(result, discovery[0])
 			discovery = discovery[1:]
 		}
 	}
 	return result
 }
+
+func qualificationDiscoveryBatch(jobs []qualificationJob, stage tournament.ProbeStage, limit int) []qualificationJob {
+	selected := fairProbeJobs(jobs, limit)
+	maintenance, discovery, firstFull := 0, 0, 0
+	for _, job := range selected {
+		switch job.priority {
+		case tournament.PriorityAssigned, tournament.PriorityWorkingPool, tournament.PriorityOneSuccess:
+			maintenance++
+		default:
+			discovery++
+			if job.firstFull {
+				firstFull++
+			}
+		}
+	}
+	log.Printf("qualification discovery stage=%s eligible=%d maintenance=%d discovery=%d first_full=%d deferred=%d",
+		stage, len(jobs), maintenance, discovery, firstFull, len(jobs)-len(selected))
+	return selected
+}
+
+func logQualificationCoverage(candidates []store.Candidate, states []store.CandidateProbeState) {
+	byFingerprint := make(map[string]store.CandidateProbeState, len(states))
+	for _, state := range states {
+		byFingerprint[state.Fingerprint] = state
+	}
+	fast, full, qualified := 0, 0, 0
+	for _, candidate := range candidates {
+		state := byFingerprint[candidate.Fingerprint]
+		if !state.LastFastProbeAt.IsZero() {
+			fast++
+		}
+		if !state.LastFullProbeAt.IsZero() {
+			full++
+		}
+		if state.Status == store.CandidateQualified && !state.Stale {
+			qualified++
+		}
+	}
+	log.Printf("qualification coverage candidates=%d fast_attempted=%d full_attempted=%d qualified=%d", len(candidates), fast, full, qualified)
+}
+
+var errBackgroundQualificationDeferred = errors.New("background qualification deferred")
 
 func discoveryCandidate(
 	candidate store.Candidate,
@@ -341,82 +399,107 @@ func (service QualificationService) runProbeJobs(
 	stage tournament.ProbeStage,
 	workerCount int,
 ) error {
-	return service.runProbeJobsObserved(ctx, now, pending, stage, workerCount, nil)
+	if len(pending) == 0 {
+		return ctx.Err()
+	}
+	if service.MobileReserves > 0 {
+		_, err := service.runProbePass(ctx, now, pending, stage, workerCount, false)
+		return err
+	}
+	count, begin := len(pending), time.Now()
+	defer func() {
+		log.Printf("qualification batch stage=%s selected=%d workers=%d elapsed_ms=%d", stage, count, workerCount, time.Since(begin).Milliseconds())
+	}()
+	pending, err := service.runProbePass(ctx, now, pending, stage, workerCount, false)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	runtime, ok := service.Agent.(interface {
+		WaitForBackgroundProbes(context.Context) bool
+	})
+	if !ok {
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	started := time.Now()
+	if !runtime.WaitForBackgroundProbes(wait) {
+		log.Printf("qualification runtime stage=%s outcome=deferred pending=%d wait_ms=%d", stage, len(pending), time.Since(started).Milliseconds())
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errBackgroundQualificationDeferred
+	}
+	log.Printf("qualification runtime stage=%s outcome=resumed pending=%d wait_ms=%d", stage, len(pending), time.Since(started).Milliseconds())
+	pending, err = service.runProbePass(ctx, now, pending, stage, workerCount, true)
+	if err == nil && len(pending) != 0 {
+		log.Printf("qualification runtime stage=%s outcome=deferred pending=%d after_resume=true", stage, len(pending))
+		return errBackgroundQualificationDeferred
+	}
+	return err
 }
 
-func (service QualificationService) runProbeJobsObserved(
+func (service QualificationService) runProbePass(
 	ctx context.Context,
 	now time.Time,
 	pending []qualificationJob,
 	stage tournament.ProbeStage,
 	workerCount int,
-	observe func(qualificationResult, store.CandidateProbeState, time.Time) error,
-) error {
-	if len(pending) == 0 {
-		return ctx.Err()
-	}
+	resuming bool,
+) ([]qualificationJob, error) {
+	return service.runProbePassObserved(ctx, now, pending, stage, workerCount, resuming, nil)
+}
+func (service QualificationService) runProbePassObserved(ctx context.Context, now time.Time, pending []qualificationJob, stage tournament.ProbeStage, workerCount int, resuming bool, observe func(qualificationResult, store.CandidateProbeState, time.Time) error) ([]qualificationJob, error) {
 	started := time.Now()
+	if len(pending) == 0 {
+		return nil, ctx.Err()
+	}
 	probeCtx, cancelProbes := context.WithCancel(ctx)
 	defer cancelProbes()
+	dispatchCtx, stopDispatch := context.WithCancel(probeCtx)
+	defer stopDispatch()
 	observationStage := store.ObservationFull
 	if stage == tournament.ProbeFast {
 		observationStage = store.ObservationFast
 	}
-	requests := make([]store.ObservationRequest, 0, len(pending))
-	for _, job := range pending {
-		requests = append(requests, store.ObservationRequest{
-			Candidate: job.candidate,
-			Stage:     observationStage,
-		})
-	}
-	reservations, err := service.Store.ReserveCandidateObservations(ctx, requests)
+	pending, err := service.reserveProbeJobs(ctx, pending, observationStage, resuming)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for index := range pending {
-		pending[index].reservation = reservations[index]
+	if len(pending) == 0 {
+		return nil, ctx.Err()
 	}
 	jobs := make(chan qualificationJob)
-	resultCapacity := len(pending)
-	if observe != nil {
-		resultCapacity = min(resultCapacity, workerCount)
-	}
-	results := make(chan qualificationResult, resultCapacity)
-	stopResults := make(chan struct{})
+	results := make(chan qualificationResult, min(len(pending), workerCount))
 	var workers sync.WaitGroup
-	defer func() {
-		close(stopResults)
-		cancelProbes()
-		if observe != nil {
-			workers.Wait()
-		}
-	}()
+	defer func() { cancelProbes(); workers.Wait() }()
 	for index := 0; index < workerCount; index++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for job := range jobs {
-				if probeCtx.Err() != nil {
+				if dispatchCtx.Err() != nil {
 					continue
 				}
 				result := service.executeProbe(probeCtx, job, stage)
-				if agentapi.SharedProbeUnavailable(result.response) {
-					cancelProbes()
-				}
 				if job.retryInfrastructure &&
-					probeCtx.Err() == nil &&
+					dispatchCtx.Err() == nil &&
+					!agentapi.SharedProbeUnavailable(result.response) &&
 					(result.err != nil || result.response.FailureClass == agentapi.FailureInfrastructure) {
 					timer := time.NewTimer(time.Second)
 					select {
 					case <-timer.C:
 						result = service.executeProbe(probeCtx, job, stage)
-					case <-probeCtx.Done():
+					case <-dispatchCtx.Done():
 						timer.Stop()
 					}
 				}
+				if agentapi.SharedProbeUnavailable(result.response) {
+					stopDispatch()
+				}
 				select {
 				case results <- result:
-				case <-stopResults:
+				case <-probeCtx.Done():
 					return
 				}
 			}
@@ -426,7 +509,7 @@ func (service QualificationService) runProbeJobsObserved(
 		for _, job := range pending {
 			select {
 			case jobs <- job:
-			case <-probeCtx.Done():
+			case <-dispatchCtx.Done():
 				close(jobs)
 				return
 			}
@@ -437,9 +520,13 @@ func (service QualificationService) runProbeJobsObserved(
 		workers.Wait()
 		close(results)
 	}()
+	completed := make(map[string]bool, len(pending))
 	for result := range results {
 		if errors.Is(result.err, context.Canceled) {
 			continue
+		}
+		if !agentapi.SharedProbeUnavailable(result.response) {
+			completed[result.job.candidate.ID] = true
 		}
 		at := now
 		if observe != nil {
@@ -450,17 +537,16 @@ func (service QualificationService) runProbeJobsObserved(
 			if errors.Is(err, store.ErrCandidateNoLongerCurrent) {
 				continue
 			}
-			return err
+			return nil, err
 		}
 		if observe != nil {
 			if err := observe(result, state, at); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		justQualified := state.FullSuccessStreak == 2
 		if service.MobileReserves > 0 {
-			justQualified = result.err == nil && result.response.Success &&
-				state.LastErrorCode == "" && state.FullSuccessStreak >= 2
+			justQualified = result.err == nil && result.response.Success && state.LastErrorCode == "" && state.FullSuccessStreak >= 2
 		}
 		if stage == tournament.ProbeFull &&
 			result.job.candidate.Kind == sources.KindVLESS &&
@@ -469,11 +555,59 @@ func (service QualificationService) runProbeJobsObserved(
 			if err := service.promoteQualifiedVLESS(
 				ctx, result.job.candidate, now,
 			); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	remaining := make([]qualificationJob, 0, len(pending)-len(completed))
+	for _, job := range pending {
+		if !completed[job.candidate.ID] {
+			remaining = append(remaining, job)
+		}
+	}
+	return remaining, nil
+}
+
+func (service QualificationService) reserveProbeJobs(ctx context.Context, jobs []qualificationJob, stage store.ObservationStage, resuming bool) ([]qualificationJob, error) {
+	ids := make([]string, len(jobs))
+	for i, job := range jobs {
+		ids[i] = job.candidate.ID
+	}
+	payloads, unreadable, err := service.Store.ProbePayloads(ctx, ids, service.DisallowRUEgress)
+	if err != nil {
+		return nil, err
+	}
+	selected := make([]qualificationJob, 0, len(jobs))
+	requests := make([]store.ObservationRequest, 0, len(jobs))
+	for _, job := range jobs {
+		payload, ok := payloads[job.candidate.ID]
+		if !ok {
+			if resuming || unreadable[job.candidate.ID] {
+				continue
+			}
+			return nil, store.ErrCandidateNoLongerCurrent
+		}
+		job.payload = payload
+		selected = append(selected, job)
+		requests = append(requests, store.ObservationRequest{Candidate: job.candidate, Stage: stage})
+	}
+	if len(requests) == 0 {
+		return nil, ctx.Err()
+	}
+	reservations, err := service.Store.ReserveCandidateObservations(ctx, requests)
+	if resuming && errors.Is(err, store.ErrCandidateNoLongerCurrent) {
+		return nil, errBackgroundQualificationDeferred
+	}
+	if err != nil {
+		return nil, err
+	}
+	for i := range selected {
+		selected[i].reservation = reservations[i]
+	}
+	return selected, nil
 }
 
 func (service QualificationService) promoteQualifiedVLESS(
@@ -515,21 +649,6 @@ func (service QualificationService) executeProbe(
 			return qualificationResult{job: job, reserveErr: err}
 		}
 		job.reservation = reservation
-	}
-	if job.payload == "" && service.MobileReserves > 0 {
-		payload, err := service.Store.CandidatePayload(ctx, job.candidate.ID)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = store.ErrCandidateNoLongerCurrent
-		}
-		if err != nil {
-			return qualificationResult{job: job, reserveErr: err}
-		}
-		job.payload = payload
-		if service.DisallowRUEgress && sources.IsRussianEgress(job.candidate.Label, payload) {
-			return qualificationResult{job: job, reservation: job.reservation, response: agentapi.ProbeResponse{
-				CandidateID: job.candidate.ID, FailureClass: agentapi.FailureCandidate, ErrorCode: "ru_egress_forbidden",
-			}}
-		}
 	}
 	request := agentapi.ProbeRequest{
 		CandidateID: job.candidate.ID,
@@ -658,7 +777,7 @@ func (service QualificationService) recordProbeResult(
 		result.job.candidate.FailureDomain != "" &&
 		result.response.FailureClass == agentapi.FailureCandidate &&
 		result.response.ErrorCode == "full_probe_failed" {
-		domainStates, err := service.Store.ListFailureDomainStates(ctx)
+		domainStates, err := service.Store.OpenFailureDomainStates(ctx, now)
 		if err != nil {
 			return state, err
 		}

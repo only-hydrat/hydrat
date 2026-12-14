@@ -49,10 +49,27 @@ func (measurer Measurer) measure(
 	defer client.CloseIdleConnections()
 	metrics := health.Metrics{}
 	latencies := make([]time.Duration, 0, 2)
+	var failedEndpoint string
 	for _, endpoint := range []string{"https://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204"} {
 		started := now()
 		if requestOK(ctx, client, endpoint) {
 			latencies = append(latencies, now().Sub(started))
+		} else {
+			failedEndpoint = endpoint
+		}
+	}
+	if protocol == health.ProtocolVLESS && len(latencies) == 1 && ctx.Err() == nil {
+		// Confirm a single inconsistent result within the existing full-probe
+		// deadline. Keep the service and transport checks in the same budget.
+		deadline, _ := ctx.Deadline()
+		if remaining := time.Until(deadline); remaining > 6*time.Second {
+			retry, cancel := context.WithTimeout(ctx, min(2*time.Second, remaining/4))
+			started := now()
+			ok := requestOK(retry, client, failedEndpoint)
+			cancel()
+			if ok {
+				latencies = append(latencies, now().Sub(started))
+			}
 		}
 	}
 	metrics.SuccessRatio = float64(len(latencies)) / 2

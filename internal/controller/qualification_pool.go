@@ -80,6 +80,10 @@ func (service QualificationService) updateWorkingPool(
 		for _, candidate := range candidates {
 			currentByFingerprint[candidate.Fingerprint] = candidate
 		}
+		egress, err := service.Store.ProbeEgressIndex(ctx, service.DisallowRUEgress)
+		if err != nil {
+			return nil, err
+		}
 		selectionCandidates := make([]tournament.Candidate, 0, len(candidates))
 		stateByFingerprint := make(map[string]store.CandidateProbeState, len(states))
 		for _, state := range states {
@@ -96,15 +100,8 @@ func (service QualificationService) updateWorkingPool(
 					state.LastSuccessAt.Before(now.Add(-mobileSavedRouteMaxAge))) {
 				continue
 			}
-			if service.DisallowRUEgress {
-				if sources.IsRussianEgress(current.Label, "") {
-					continue
-				}
-				if payload, err := service.Store.CandidatePayload(ctx, current.ID); err == nil {
-					if sources.IsRussianEgress(current.Label, payload) {
-						continue
-					}
-				}
+			if !egress.Allows(current.ID) {
+				continue
 			}
 			stateByFingerprint[state.Fingerprint] = state
 			selectionCandidates = append(selectionCandidates, tournament.Candidate{

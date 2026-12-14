@@ -594,7 +594,7 @@ func TestClearWorkingPoolByKindPreservesVLESSMembership(t *testing.T) {
 }
 
 func candidateStateTestStore(
-	t *testing.T,
+	t testing.TB,
 	inputs []CandidateInput,
 ) (*Store, map[string]Candidate) {
 	t.Helper()

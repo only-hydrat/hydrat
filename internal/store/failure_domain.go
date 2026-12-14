@@ -414,12 +414,17 @@ func (store *Store) ElectFailureDomainCanary(
 }
 
 func (store *Store) ListFailureDomainStates(ctx context.Context) ([]FailureDomainState, error) {
+	return store.listFailureDomainStates(ctx, "")
+}
+func (store *Store) OpenFailureDomainStates(ctx context.Context, now time.Time) ([]FailureDomainState, error) {
+	return store.listFailureDomainStates(ctx, " WHERE open_until > ?", now.Unix())
+}
+
+func (store *Store) listFailureDomainStates(ctx context.Context, filter string, args ...any) ([]FailureDomainState, error) {
 	rows, err := store.db.QueryContext(ctx, `
-		SELECT domain, failure_count, window_started_at, open_until,
+ SELECT domain, failure_count, window_started_at, open_until,
 		       canary_candidate, updated_at
-		FROM failure_domain_state
-		ORDER BY domain
-	`)
+		FROM failure_domain_state `+filter+` ORDER BY domain`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list failure domain states: %w", err)
 	}

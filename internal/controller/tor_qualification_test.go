@@ -803,6 +803,8 @@ func (profiles *churningReconcileProfiles) ReconcileProfiles(
 	ctx context.Context,
 	_ []torpool.Candidate,
 ) ([]torpool.Profile, error) {
+	// Simulate actual inventory churn. Identical refreshes preserve the epoch.
+	profiles.inputs[1].Label += "!"
 	if err := profiles.database.ReplaceCandidates(
 		ctx, profiles.sourceID, profiles.inputs,
 	); err != nil {

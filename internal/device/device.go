@@ -22,7 +22,7 @@ import (
 const (
 	profileID     = "local-device"
 	TunnelCIDR    = xrayapi.DeviceTunnelAddress + "/32"
-	maxImportSize = 4 * 1024 * 1024
+	maxImportSize = 4 << 20
 )
 
 type App struct {
@@ -89,10 +89,7 @@ func open(ctx context.Context, directory string, mobile bool, client *http.Clien
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
-	refresher := refresh.New(database, client, maxImportSize)
-	if mobile {
-		refresher.WithFullPublicInventory()
-	}
+	refresher := refresh.New(database, client, refresh.DefaultMaxBody)
 	app := &App{
 		database: database, refresher: refresher, key: key,
 		sourcesChanged: make(chan struct{}, 1), sourceRemoved: make(chan struct{}, 1),

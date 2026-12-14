@@ -2,7 +2,7 @@ package health
 
 import "time"
 
-const DefaultMinVLESSScore = 80
+const DefaultMinVLESSScore = 77
 
 type Protocol string
 
@@ -45,7 +45,7 @@ func EvaluateWithMinVLESSScore(metrics Metrics, protocol Protocol, minScore floa
 	latency := 1 - clamp(float64(metrics.Latency)/(float64(2)*float64(time.Second)))
 	throughput := clamp(metrics.ThroughputMbps / 50)
 	load := 1 - clamp(metrics.ActiveLoad)
-	score := 100 * (0.50*stability + 0.25*latency + 0.15*throughput + 0.10*load)
+	score := 50*stability + 25*latency + 15*throughput + 10*load
 	gates := metrics.ChatGPTWeb && metrics.OpenAI401 && metrics.TelegramWeb &&
 		metrics.TelegramMTProto && metrics.YouTubeWeb && metrics.InstagramWeb
 	tcp := gates && (protocol == ProtocolTor || score >= minScore)

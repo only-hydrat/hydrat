@@ -43,7 +43,7 @@ func TestRealXrayProbeRuntimeStabilizes(t *testing.T) {
 	testCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	fixture := startRealXrayFixture(t, testCtx, binary)
+	fixture := startRealXrayFixture(t, testCtx, binary, 250)
 	samples := fixture.RunChurn(t, 520, []string{"raw", "ws", "xhttp"})
 	final := fixture.runtime.Snapshot()
 	wantFinal := Snapshot{
@@ -117,6 +117,32 @@ func TestRealXrayProbeRuntimeStabilizes(t *testing.T) {
 	)
 }
 
+func TestRealXrayProbeRuntimeExtendedLimit(t *testing.T) {
+	binary := strings.TrimSpace(os.Getenv("HYDRAT_XRAY_BINARY"))
+	if binary == "" {
+		t.Fatal("HYDRAT_XRAY_BINARY is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	fixture := startRealXrayFixture(t, ctx, binary, 500)
+	samples := fixture.RunChurn(t, 520, []string{"raw", "ws", "xhttp"})
+	final := fixture.runtime.Snapshot()
+	if final.Status != "ready" || final.Epoch != 2 || final.CompletedProbes != 20 || final.RecycleCount != 1 || final.LastRecycleReason != reasonProbeLimit || len(samples) == 0 || samples[len(samples)-1] != final {
+		t.Fatalf("extended runtime snapshot=%+v", final)
+	}
+	if err := fixture.noPendingRecycle(); err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range samples {
+		if sample.RSSBytes <= 0 || sample.RSSBytes >= 256<<20 || sample.FDCount <= 0 || sample.FDCount >= 512 {
+			t.Fatalf("invalid runtime resources: %+v", sample)
+		}
+	}
+	pending, unexpected := fixture.originArrivals.counts()
+	if pending != 0 || unexpected != 0 || fixture.originConfirmed.Load() != 520 || fixture.heldConfirmed.Load() != 1 || fixture.OldEpochMutations() != 0 || fixture.ActiveProbeSOCKS() != 0 || fixture.mainFreedomChecks != 1 || fixture.metrics.failures.Load() != 0 {
+		t.Fatal("extended churn lost requests, resources or epoch isolation")
+	}
+}
 func TestRealXrayCriticalActiveLaneReachesHeldOriginAcrossAllFortyEightSlots(t *testing.T) {
 	binary := strings.TrimSpace(os.Getenv("HYDRAT_XRAY_BINARY"))
 	if binary == "" {
@@ -374,7 +400,7 @@ type realXrayFixture struct {
 func startRealXrayFixture(
 	t *testing.T,
 	ctx context.Context,
-	binary string,
+	binary string, limit int,
 ) *realXrayFixture {
 	t.Helper()
 	if info, err := os.Stat(binary); err != nil {
@@ -447,7 +473,7 @@ func startRealXrayFixture(
 		Binary:           binary,
 		ConfigPath:       filepath.Join("testdata", "probe.json"),
 		APIAddress:       realXrayProbeAPI,
-		MaxProbes:        250,
+		MaxProbes:        uint64(limit),
 		MaxRSSBytes:      256 << 20,
 		MaxFDs:           512,
 		DrainTimeout:     2 * time.Second,
@@ -484,7 +510,7 @@ func (fixture *realXrayFixture) RunChurn(
 	for probeNumber := 1; probeNumber <= completed; probeNumber++ {
 		transport := transports[(probeNumber-1)%len(transports)]
 		var held *heldRealXrayProbe
-		if probeNumber == 250 || probeNumber == 500 {
+		if probeNumber%int(fixture.runtime.config.MaxProbes) == 0 {
 			held = fixture.startHeldCancellation(t, transport)
 		}
 
@@ -929,8 +955,9 @@ func (fixture *realXrayFixture) verifyRecycle(
 ) {
 	t.Helper()
 	oldEpoch := held.lease.Epoch
-	expectedOldEpoch := uint64(probeNumber / 250)
-	if probeNumber%250 != 0 || oldEpoch != expectedOldEpoch {
+	limit := fixture.runtime.config.MaxProbes
+	expectedOldEpoch := uint64(probeNumber) / limit
+	if uint64(probeNumber)%limit != 0 || oldEpoch != expectedOldEpoch {
 		t.Fatalf(
 			"recycle trigger probe=%d old_epoch=%d, want production threshold epoch=%d",
 			probeNumber,
@@ -942,10 +969,10 @@ func (fixture *realXrayFixture) verifyRecycle(
 		return snapshot.Epoch == oldEpoch && snapshot.Status == "draining"
 	}, "probe runtime to begin draining")
 	draining := fixture.runtime.Snapshot()
-	if draining.CompletedProbes != 250 ||
+	if draining.CompletedProbes != limit ||
 		draining.LastRecycleReason != reasonProbeLimit {
 		t.Fatalf(
-			"recycle trigger snapshot=%+v, want 250 completed probes and probe_limit",
+			"recycle trigger snapshot=%+v, want configured number of completed probes and probe_limit",
 			draining,
 		)
 	}

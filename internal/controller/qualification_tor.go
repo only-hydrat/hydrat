@@ -12,7 +12,6 @@ import (
 	"github.com/only-hydrat/hydrat/internal/tournament"
 )
 
-
 func (service QualificationService) signalPromotion() {
 	if service.Promotions == nil {
 		return
@@ -28,16 +27,20 @@ func (service QualificationService) nextTorJob(
 	candidate store.Candidate,
 	now time.Time,
 ) (qualificationJob, tournament.ProbeStage, bool, error) {
-	for _, stage := range []tournament.ProbeStage{tournament.ProbeFast, tournament.ProbeFull} {
-		jobs, err := service.discoveryJobs(ctx, []store.Candidate{candidate}, now, stage)
-		if err != nil {
-			return qualificationJob{}, "", false, err
-		}
-		if len(jobs) > 0 {
-			return jobs[0], stage, true, nil
-		}
+	state, err := service.Store.DiscoveryState(ctx, candidate.Fingerprint)
+	if err != nil {
+		return qualificationJob{}, "", false, err
 	}
-	return qualificationJob{}, "", false, nil
+	queue := tournament.BuildDiscoveryQueue([]tournament.Candidate{discoveryCandidate(candidate, state)}, tournament.QueuePolicy{Now: now, ResetWindow: service.ResetWindow})
+	if len(queue) == 0 {
+		return qualificationJob{}, "", false, nil
+	}
+	payloads, _, err := service.Store.ProbePayloads(ctx, []string{candidate.ID}, service.DisallowRUEgress)
+	if err != nil {
+		return qualificationJob{}, "", false, err
+	}
+	payload, ok := payloads[candidate.ID]
+	return qualificationJob{candidate: candidate, payload: payload, priority: queue[0].Priority}, queue[0].Stage, ok, nil
 }
 
 func (service QualificationService) runTorCandidates(
@@ -56,6 +59,9 @@ func (service QualificationService) runTorCandidates(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		return nil
+	}
+	if len(torCandidates) == 0 {
 		return nil
 	}
 	orderedCandidates, err := service.prioritizeTorCandidates(ctx, torCandidates, now)
@@ -79,8 +85,11 @@ candidateLoop:
 			if err != nil && torContext.Err() != nil {
 				return budgetExpired()
 			}
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				continue candidateLoop
 			}
 			result := service.executeProbe(torContext, job, stage)
 			state, err := service.recordProbeResult(ctx, now, result, stage)
@@ -97,11 +106,7 @@ candidateLoop:
 				break
 			}
 			if state.Status == store.CandidateQualified {
-				currentCandidates, err := service.Store.ListCandidates(ctx, "")
-				if err != nil {
-					return err
-				}
-				profiles, err := service.updateWorkingPool(ctx, currentCandidates, now)
+				profiles, err := service.updateWorkingPool(ctx, nil, now)
 				if err != nil {
 					return err
 				}

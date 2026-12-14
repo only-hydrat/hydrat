@@ -207,7 +207,7 @@ class MainActivity : Activity() {
             addView(numberSetting(tr("Быстрые проверки в фоне"), preferences.backgroundWorkers, (1..8).toList()) {
                 preferences.backgroundWorkers = it
             }, ui.block(10))
-            addView(numberSetting(tr("Порог качества VLESS"), preferences.minVlessScore, (50..100 step 5).toList()) {
+            addView(numberSetting(tr("Порог качества VLESS"), preferences.minVlessScore, vlessScoreChoices) {
                 preferences.minVlessScore = it
             }, ui.block(10))
         }, ui.block(9))

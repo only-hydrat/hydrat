@@ -1087,7 +1087,7 @@ func TestProductionEnvironmentAndComposeContract(t *testing.T) {
 	}
 	config := readText(t, filepath.Join(root, "config/config.yml"))
 	for _, expected := range []string{
-		"max_candidates: 10000", "working_pool_size: 200",
+		"max_candidates: 0", "working_pool_size: 200",
 		"reset_window: 5h", "promotion_ratio: 0.15",
 		"fast_workers: 8", "full_workers: 4", "active_workers: 32",
 		"active_route_limit: 16", "active_overlap: 2",

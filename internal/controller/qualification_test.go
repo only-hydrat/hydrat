@@ -450,7 +450,7 @@ func TestDiscoveryJobsPrioritizeAssignedCandidateAndWorkingReserve(t *testing.T)
 }
 
 func TestQualificationCycleBoundsAndRotatesUnknownExploration(t *testing.T) {
-	inputs := make([]store.CandidateInput, 80)
+	inputs := make([]store.CandidateInput, 160)
 	for index := range inputs {
 		fingerprint := fmt.Sprintf("unknown-%03d", index)
 		inputs[index] = store.CandidateInput{
@@ -468,19 +468,19 @@ func TestQualificationCycleBoundsAndRotatesUnknownExploration(t *testing.T) {
 	if err := service.runAgent(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}
-	if got := agent.count(); got != 64 {
-		t.Fatalf("first cycle probed %d unknown candidates, want 64", got)
+	if got := agent.count(); got != 128 {
+		t.Fatalf("first cycle probed %d unknown candidates, want 128", got)
 	}
 	if err := service.runAgent(context.Background(), now.Add(5*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if got := agent.uniqueCount(); got != 80 {
-		t.Fatalf("two cycles reached %d unique candidates, want 80", got)
+	if got := agent.uniqueCount(); got != 160 {
+		t.Fatalf("two cycles reached %d unique candidates, want 160", got)
 	}
 }
 
 func TestQualificationCycleBoundsAndRotatesFullExploration(t *testing.T) {
-	inputs := make([]store.CandidateInput, 40)
+	inputs := make([]store.CandidateInput, 80)
 	for index := range inputs {
 		fingerprint := fmt.Sprintf("unknown-%03d", index)
 		inputs[index] = store.CandidateInput{
@@ -499,14 +499,14 @@ func TestQualificationCycleBoundsAndRotatesFullExploration(t *testing.T) {
 	if err := service.runAgent(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}
-	if got := agent.count(); got != 32 {
-		t.Fatalf("first cycle fully probed %d unknown candidates, want 32", got)
+	if got := agent.count(); got != 64 {
+		t.Fatalf("first cycle fully probed %d unknown candidates, want 64", got)
 	}
 	if err := service.runAgent(context.Background(), now.Add(5*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if got := agent.uniqueCount(); got != 40 {
-		t.Fatalf("two cycles fully probed %d unique candidates, want 40", got)
+	if got := agent.uniqueCount(); got != 80 {
+		t.Fatalf("two cycles fully probed %d unique candidates, want 80", got)
 	}
 }
 
